@@ -334,6 +334,8 @@ pub struct ResultsTemplate {
     pub suggestions: Vec<String>,
     pub infoboxes: Vec<InfoboxView>,
     pub unresponsive_engines: Vec<String>,
+    pub has_suspended: bool,
+    pub suspended_engines: Vec<SuspendedEngineView>,
     pub number_of_results: u64,
     pub pageno: u32,
     pub prev_url: String,

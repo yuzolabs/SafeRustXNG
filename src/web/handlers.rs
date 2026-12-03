@@ -438,6 +438,8 @@ fn results_page(
         })
         .collect();
 
+    let suspended_engines = super::suspended_engine_views(state.searcher.as_ref());
+
     render(ResultsTemplate {
         instance_name: state.settings().general.instance_name.clone(),
         version: VERSION.to_string(),
@@ -454,6 +456,8 @@ fn results_page(
         infoboxes,
         has_unresponsive: !unresponsive.is_empty(),
         unresponsive_engines: unresponsive,
+        has_suspended: !suspended_engines.is_empty(),
+        suspended_engines,
         number_of_results: response.number_of_results,
         pageno,
         has_prev: prev_url.is_some(),
