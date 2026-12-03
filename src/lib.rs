@@ -38,6 +38,7 @@ mod media_fetch;
 pub mod metrics;
 pub mod network;
 pub mod plugins;
+pub mod probe;
 pub mod quality;
 pub mod query;
 pub mod results;

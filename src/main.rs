@@ -1,5 +1,6 @@
 //! Binary entry point: `saferustxng [--config FILE] [--bind ADDRESS] [--port PORT]`.
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,6 +22,11 @@ OPTIONS:
     -p, --port <PORT>      Port to listen on (default: server.port)
     --check-config         Validate the settings, build the engines and print
                            whether this instance can search (no socket is opened)
+    --check-engines        Send a live diagnostic query to every enabled engine
+                           and classify its response (uses network, no socket)
+    --query <TEXT>         Probe query for --check-engines (default: rust)
+    --timeout <SECONDS>    Per-engine timeout for --check-engines (default: 5)
+    --json                 Print --check-engines output as JSON
     -v, --version          Print the version
     -h, --help             Print this help
 
@@ -32,6 +38,10 @@ ENVIRONMENT:
 
 struct Args {
     check_config: bool,
+    check_engines: bool,
+    query: Option<String>,
+    timeout: Option<f64>,
+    json: bool,
     config: Option<PathBuf>,
     bind: Option<String>,
     port: Option<u16>,
@@ -40,6 +50,10 @@ struct Args {
 fn parse_args() -> Result<Option<Args>, String> {
     let mut args = Args {
         check_config: false,
+        check_engines: false,
+        query: None,
+        timeout: None,
+        json: false,
         config: None,
         bind: None,
         port: None,
@@ -52,6 +66,15 @@ fn parse_args() -> Result<Option<Args>, String> {
                 return Ok(None);
             }
             "--check-config" => args.check_config = true,
+            "--check-engines" => args.check_engines = true,
+            "--json" => args.json = true,
+            "--query" => {
+                args.query = Some(argv.next().ok_or("--query needs a value")?);
+            }
+            "--timeout" => {
+                let value = argv.next().ok_or("--timeout needs seconds")?;
+                args.timeout = Some(value.parse().map_err(|_| "--timeout needs seconds")?);
+            }
             "-v" | "--version" => {
                 println!("{}", version_string());
                 return Ok(None);
@@ -74,6 +97,16 @@ fn parse_args() -> Result<Option<Args>, String> {
                     other["--port=".len()..]
                         .parse()
                         .map_err(|_| "--port needs a number")?,
+                );
+            }
+            other if other.starts_with("--query=") => {
+                args.query = Some(other["--query=".len()..].to_string());
+            }
+            other if other.starts_with("--timeout=") => {
+                args.timeout = Some(
+                    other["--timeout=".len()..]
+                        .parse()
+                        .map_err(|_| "--timeout needs seconds")?,
                 );
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
@@ -99,6 +132,24 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.check_engines && args.check_config {
+        eprintln!("error: --check-engines only accepts --config, --query, --timeout and --json");
+        return ExitCode::from(2);
+    }
+    if args.check_engines && (args.bind.is_some() || args.port.is_some()) {
+        eprintln!("error: --check-engines does not open a socket; drop --bind/--port");
+        return ExitCode::from(2);
+    }
+    if !args.check_engines && (args.query.is_some() || args.timeout.is_some() || args.json) {
+        eprintln!("error: --query, --timeout and --json need --check-engines");
+        return ExitCode::from(2);
+    }
+    if let Some(timeout) = args.timeout {
+        if !timeout.is_finite() || timeout <= 0.0 {
+            eprintln!("error: --timeout needs a positive number of seconds");
+            return ExitCode::from(2);
+        }
+    }
 
     let settings_path = args.config.or_else(Settings::path_from_env);
     let mut settings = match Settings::load(settings_path.as_deref()) {
@@ -108,11 +159,15 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let address = match apply_listener(&mut settings, args.bind, args.port) {
-        Ok(address) => address,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
+    let address = if args.check_engines {
+        None
+    } else {
+        match apply_listener(&mut settings, args.bind, args.port) {
+            Ok(address) => Some(address),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
         }
     };
 
@@ -126,6 +181,31 @@ async fn main() -> ExitCode {
     };
     for warning in &warnings {
         tracing::warn!("{}", warning);
+    }
+    if args.check_engines {
+        let options = saferustxng::probe::ProbeOptions {
+            query: args
+                .query
+                .unwrap_or_else(|| saferustxng::probe::DEFAULT_QUERY.to_string()),
+            timeout: std::time::Duration::from_secs_f64(
+                args.timeout
+                    .unwrap_or(saferustxng::probe::DEFAULT_TIMEOUT.as_secs_f64()),
+            ),
+            concurrency: saferustxng::probe::DEFAULT_CONCURRENCY,
+        };
+        let summary = saferustxng::probe::run(&searcher, &options).await;
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        if args.json {
+            let _ = writeln!(out, "{}", summary.to_json());
+        } else {
+            for report in &summary.engines {
+                if writeln!(out, "{}", report.line()).is_err() {
+                    break;
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
     }
     if args.check_config {
         let readiness = saferustxng::diagnostics::Readiness::evaluate(
@@ -173,6 +253,7 @@ async fn main() -> ExitCode {
             },
         ));
 
+    let address = address.expect("the listen address is resolved outside --check-engines");
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {
