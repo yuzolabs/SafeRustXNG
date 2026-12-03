@@ -374,7 +374,10 @@ engine = "json_engine"
 shortcut = "mdn"
 categories = ["it"]
 paging = true
-search_url = "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}"
+language_support = true
+send_page_num_on_first_page = true
+language_map = { en = "en-US" }
+search_url = "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}&locale={language}"
 results_query = "documents"
 url_query = "mdn_url"
 title_query = "title"
@@ -423,6 +426,7 @@ shortcut = "pack"
 categories = ["it", "packages"]
 paging = true
 timeout = 5.0
+send_page_num_on_first_page = true
 search_url = "https://packagist.org/search.json?q={query}&page={pageno}"
 results_query = "results"
 url_query = "url"
