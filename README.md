@@ -109,7 +109,7 @@ cargo install --git https://github.com/yuzolabs/SafeRustXNG.git --branch main --
 ```
 
 This installs `saferustxng` (reporting `SafeRustXNG 0.26.0`) and `saferustxng-index`.
-`Cargo.toml` declares Rust 1.88 as the minimum supported version (MSRV) and the CI workflow defines a Rust 1.88.0 job; local verification used Rust 1.98.0 (`rustc 1.98.0 (88d9e12ae 2026-08-18)`).
+`Cargo.toml` declares Rust 1.89 as the minimum supported version (MSRV) and the CI workflow defines a Rust 1.89.0 job; local verification used Rust 1.98.0 (`rustc 1.98.0 (88d9e12ae 2026-08-18)`).
 (Installing `--git https://github.com/sahenjp/RustXNG.git --tag v0.26.0` installs the upstream-only/historical `v0.26.0` tag, which is not verified to contain SafeRustXNG's HTML-fetching removals.)
 
 ### 3. Docker
@@ -146,7 +146,7 @@ cargo build --release --locked --bin saferustxng
 ./target/release/saferustxng --bind 127.0.0.1 --port 29483
 ```
 
-The built binary is `target/release/saferustxng` and reports `SafeRustXNG 0.26.0`. Use Rust 1.88 or newer, preferably the current stable toolchain.
+The built binary is `target/release/saferustxng` and reports `SafeRustXNG 0.26.0`. Use Rust 1.89 or newer, preferably the current stable toolchain.
 
 ## Configuration and operation
 

@@ -107,7 +107,7 @@ cargo install --git https://github.com/yuzolabs/SafeRustXNG.git --branch main --
 ```
 
 `saferustxng`（バージョン出力`SafeRustXNG 0.26.0`）と`saferustxng-index`が導入されます。
-`Cargo.toml`で宣言されている最低対応版（MSRV）はRust 1.88（CIワークフローにRust 1.88.0ジョブを定義）で、ローカル検証はRust 1.98.0（`rustc 1.98.0 (88d9e12ae 2026-08-18)`）で実施しています。
+`Cargo.toml`で宣言されている最低対応版（MSRV）はRust 1.89（CIワークフローにRust 1.89.0ジョブを定義）で、ローカル検証はRust 1.98.0（`rustc 1.98.0 (88d9e12ae 2026-08-18)`）で実施しています。
 （`--git https://github.com/sahenjp/RustXNG.git --tag v0.26.0`は上流の履歴タグであり、SafeRustXNGのHTML取得削除が含まれることは確認されていません。）
 
 ### 3. Docker
@@ -144,7 +144,7 @@ cargo build --release --locked --bin saferustxng
 ./target/release/saferustxng --bind 127.0.0.1 --port 29483
 ```
 
-生成されるバイナリは`target/release/saferustxng`（バージョン出力`SafeRustXNG 0.26.0`）です。Rust 1.88以降（推奨は現在のstable）を利用してください。
+生成されるバイナリは`target/release/saferustxng`（バージョン出力`SafeRustXNG 0.26.0`）です。Rust 1.89以降（推奨は現在のstable）を利用してください。
 
 ## 設定と運用
 
