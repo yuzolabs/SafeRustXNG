@@ -289,7 +289,14 @@ impl Searcher {
     }
 
     /// Run a search: this is the entry point used by the web layer.
-    pub async fn search(&self, mut request: SearchRequest) -> SearchResponse {
+    pub async fn search(&self, request: SearchRequest) -> SearchResponse {
+        let started = Instant::now();
+        let response = self.search_inner(request).await;
+        self.metrics.record_search_duration(started.elapsed());
+        response
+    }
+
+    async fn search_inner(&self, mut request: SearchRequest) -> SearchResponse {
         Metrics::incr(&self.metrics.searches, 1);
         let context = PluginContext {
             search_query: request.query.query_text(),

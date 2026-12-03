@@ -106,6 +106,19 @@ pub fn router(state: AppState) -> Router {
         // by axum as plain text before a handler runs; a JSON caller should
         // still receive JSON.
         .layer(axum::middleware::from_fn(format_extractor_errors))
+        // Count responses by status class where every caller sees it: the
+        // binary, the tests and library users of `router`.
+        .layer(axum::middleware::from_fn({
+            let metrics = state.searcher.metrics.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let metrics = metrics.clone();
+                async move {
+                    let response = next.run(request).await;
+                    metrics.record_status(response.status().as_u16());
+                    response
+                }
+            }
+        }))
         .with_state(state)
 }
 

@@ -862,6 +862,9 @@ fn prometheus_metrics(state: &AppState) -> String {
     let counter = |name: &str, help: &str, out: &mut String| {
         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
     };
+    let gauge = |name: &str, help: &str, out: &mut String| {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+    };
     counter(
         "searxng_search_requests_total",
         "Number of searches served",
@@ -884,6 +887,16 @@ fn prometheus_metrics(state: &AppState) -> String {
         "# HELP searxng_uptime_seconds Process uptime\n# TYPE searxng_uptime_seconds gauge\n",
     );
     out.push_str(&format!("searxng_uptime_seconds {:.3}\n", metrics.uptime));
+    out.push_str("# HELP searxng_search_duration_seconds_sum Total time spent inside searches\n# TYPE searxng_search_duration_seconds_sum counter\n");
+    out.push_str(&format!(
+        "searxng_search_duration_seconds_sum {:.6}\n",
+        metrics.search_duration_micros as f64 / 1_000_000.0
+    ));
+    out.push_str("# HELP searxng_search_duration_seconds_count Searches that contributed to the sum\n# TYPE searxng_search_duration_seconds_count counter\n");
+    out.push_str(&format!(
+        "searxng_search_duration_seconds_count {}\n",
+        metrics.search_duration_count
+    ));
     counter("searxng_cache_hit_total", "Number of cache hits", &mut out);
     out.push_str(&format!("searxng_cache_hit_total {}\n", cache.hit));
     counter(
@@ -896,6 +909,81 @@ fn prometheus_metrics(state: &AppState) -> String {
         "# HELP searxng_cache_entries Cached responses\n# TYPE searxng_cache_entries gauge\n",
     );
     out.push_str(&format!("searxng_cache_entries {}\n", cache.entries));
+    counter(
+        "searxng_cache_error_total",
+        "Cache backend errors (decode or transport)",
+        &mut out,
+    );
+    out.push_str(&format!("searxng_cache_error_total {}\n", cache.error));
+    gauge(
+        "searxng_cache_bytes",
+        "Bytes held by the in-memory cache",
+        &mut out,
+    );
+    out.push_str(&format!("searxng_cache_bytes {}\n", cache.bytes));
+
+    let readiness = crate::diagnostics::Readiness::evaluate(
+        state.settings(),
+        state.searcher.registry.len(),
+        Some(state.searcher.local_index.is_some()),
+    );
+    gauge(
+        "searxng_ready",
+        "1 when a search source (engine or local index) is configured",
+        &mut out,
+    );
+    out.push_str(&format!("searxng_ready {}\n", u8::from(readiness.ready)));
+    gauge(
+        "searxng_engines_configured",
+        "Engines built from the configuration",
+        &mut out,
+    );
+    out.push_str(&format!(
+        "searxng_engines_configured {}\n",
+        readiness.engines
+    ));
+    gauge(
+        "searxng_local_index",
+        "1 when a configured local index exists on disk",
+        &mut out,
+    );
+    out.push_str(&format!(
+        "searxng_local_index {}\n",
+        u8::from(readiness.local_index)
+    ));
+
+    let limiter = state.limiter.stats();
+    out.push_str("# HELP searxng_limiter_requests_total Requests seen by the limiter, by verdict\n# TYPE searxng_limiter_requests_total counter\n");
+    out.push_str(&format!(
+        "searxng_limiter_requests_total{{verdict=\"allowed\"}} {}\n",
+        limiter.allowed
+    ));
+    out.push_str(&format!(
+        "searxng_limiter_requests_total{{verdict=\"challenged\"}} {}\n",
+        limiter.challenged
+    ));
+    out.push_str(&format!(
+        "searxng_limiter_requests_total{{verdict=\"blocked\"}} {}\n",
+        limiter.blocked
+    ));
+    gauge(
+        "searxng_limiter_tracked",
+        "Clients currently tracked by the limiter",
+        &mut out,
+    );
+    out.push_str(&format!("searxng_limiter_tracked {}\n", limiter.tracked));
+
+    out.push_str("# HELP searxng_http_responses_total HTTP responses by status class\n# TYPE searxng_http_responses_total counter\n");
+    for (class, value) in [
+        ("2xx", metrics.response_2xx),
+        ("3xx", metrics.response_3xx),
+        ("4xx", metrics.response_4xx),
+        ("5xx", metrics.response_5xx),
+    ] {
+        out.push_str(&format!(
+            "searxng_http_responses_total{{status=\"{class}\"}} {value}\n"
+        ));
+    }
 
     out.push_str("# HELP searxng_engines_request_count_total Requests sent to an engine\n# TYPE searxng_engines_request_count_total counter\n");
     out.push_str("# HELP searxng_engines_result_count_total Results returned by an engine\n# TYPE searxng_engines_result_count_total counter\n");
