@@ -280,6 +280,8 @@ async fn cached_html_is_not_returned_to_engines() {
                 final_url: url.into(),
                 headers: [("content-type".into(), "text/html".into())].into(),
                 body: Arc::new(b"<html>stale cache entry</html>".to_vec()),
+                etag: None,
+                last_modified: None,
             },
         )
         .await;
