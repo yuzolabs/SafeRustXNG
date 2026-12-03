@@ -181,6 +181,7 @@ pub struct Searcher {
     pub settings: Arc<Settings>,
     pub registry: Arc<EngineRegistry>,
     pub network: Arc<Network>,
+    embed_client: reqwest::Client,
     pub cache: Arc<Cache>,
     pub states: Arc<EngineStates>,
     pub metrics: Arc<Metrics>,
@@ -226,7 +227,13 @@ impl Searcher {
                 settings.cache.max_bytes.max(1024),
             ),
         };
+        let embed_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|error| error.to_string())?;
         Ok(Self {
+            embed_client,
             local_index: open_local_index(&settings),
             plugins: Arc::new(PluginManager::from_settings(&settings)),
             settings: Arc::new(settings),
@@ -996,11 +1003,8 @@ impl Searcher {
             "model": self.settings.search.embedding_model,
             "input": texts,
         });
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|error| error.to_string())?;
-        let response = client
+        let mut response = self
+            .embed_client
             .post(&url)
             .header(reqwest::header::ACCEPT, "application/json")
             .json(&body)
@@ -1015,11 +1019,18 @@ impl Searcher {
         )
         .map_err(|error| error.to_string())?;
         let status = response.status();
-        let payload: serde_json::Value =
-            response.json().await.map_err(|error| error.to_string())?;
         if !status.is_success() {
             return Err(format!("embeddings http {}", status.as_u16()));
         }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+            if chunk.len() > 16 * 1024 * 1024 - bytes.len() {
+                return Err("embeddings response too large".to_string());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let payload: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         let mut data = payload
             .get("data")
             .and_then(|value| value.as_array())
@@ -1323,6 +1334,11 @@ mod orchestration_tests {
         }
         let network = Network::from_settings(&settings).unwrap();
         Searcher {
+            embed_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap(),
             local_index: None,
             plugins: Arc::new(PluginManager::new()),
             settings: Arc::new(settings),
