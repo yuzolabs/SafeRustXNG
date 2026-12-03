@@ -37,6 +37,7 @@ pub mod localindex;
 mod media_fetch;
 pub mod metrics;
 pub mod network;
+pub mod official;
 pub mod plugins;
 pub mod probe;
 pub mod quality;

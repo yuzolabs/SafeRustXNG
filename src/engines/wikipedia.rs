@@ -104,3 +104,24 @@ impl Engine for Wikipedia {
         Ok(results)
     }
 }
+
+/// MediaWiki's `wfUrlencode` path encoding for an article title, used by
+/// Wikidata `schema:about` IRIs.
+pub fn wiki_title_path(title: &str) -> String {
+    const KEEP: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~')
+        .remove(b';')
+        .remove(b'@')
+        .remove(b'$')
+        .remove(b'!')
+        .remove(b'*')
+        .remove(b'(')
+        .remove(b')')
+        .remove(b',')
+        .remove(b'/')
+        .remove(b':');
+    percent_encoding::utf8_percent_encode(&title.replace(' ', "_"), KEEP).to_string()
+}

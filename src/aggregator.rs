@@ -211,6 +211,9 @@ pub struct Searcher {
 /// Extra weight for a source the query names ("... arxiv", "... npm").
 const ROUTED_WEIGHT: f64 = 2.0;
 
+/// Longest wait for the Wikidata official-site lookup.
+const OFFICIAL_SITE_BUDGET: Duration = Duration::from_millis(1500);
+
 /// Open the configured local index, if any.
 fn open_local_index(settings: &Settings) -> Option<Arc<crate::localindex::LocalIndex>> {
     let path = settings.search.local_index_path.trim();
@@ -495,20 +498,28 @@ impl Searcher {
         // A general search that names a specialised source ("... arxiv",
         // "... github") also asks that source, without the site's name.
         let routed = self.site_routes(&request, &engines);
+        // The official-site lookup starts as soon as Wikipedia has answered,
+        // not after the slowest engine.
+        let official_tasks = std::sync::Mutex::new(tokio::task::JoinSet::new());
+        let start_official = |outcome: &EngineOutcome| {
+            if let Ok(mut tasks) = official_tasks.lock() {
+                self.start_official_lookup(&request, outcome, &mut tasks);
+            }
+        };
         let main = async {
             match request.strategy {
                 crate::settings::SearchStrategy::Parallel
                     if self.settings.search.early_stop_grace > 0.0 =>
                 {
-                    self.run_parallel_bounded(&engines, &request, deadline)
+                    self.run_parallel_bounded(&engines, &request, deadline, &start_official)
                         .await
                 }
                 crate::settings::SearchStrategy::Parallel => {
-                    futures::future::join_all(
-                        engines
-                            .iter()
-                            .map(|engine| self.run_engine_catching(engine, &request, deadline)),
-                    )
+                    futures::future::join_all(engines.iter().map(|engine| async {
+                        let outcome = self.run_engine_catching(engine, &request, deadline).await;
+                        start_official(&outcome);
+                        outcome
+                    }))
                     .await
                 }
                 crate::settings::SearchStrategy::Staged => {
@@ -534,6 +545,14 @@ impl Searcher {
             outcome.weight *= ROUTED_WEIGHT;
             outcome
         }));
+
+        // Staged searches did not start the lookup while running.
+        for outcome in &outcomes {
+            start_official(outcome);
+        }
+        let mut official_tasks = official_tasks
+            .into_inner()
+            .unwrap_or_else(|error| error.into_inner());
 
         // Remember which engines answered before the outcomes are consumed;
         // the deep-page pass only asks those again.
@@ -646,6 +665,22 @@ impl Searcher {
             }
         }
 
+        if !official_tasks.is_empty() {
+            let wait = Duration::from_millis(self.settings.search.official_sites_wait_ms);
+            let found = tokio::time::timeout(wait, official_tasks.join_next()).await;
+            if let Ok(Some(Ok(found))) = found {
+                let items: Vec<EngineItem> = found.into_iter().map(EngineItem::Result).collect();
+                response.engines.push("official site".to_string());
+                container.extend(
+                    "official site",
+                    self.settings.search.official_sites_weight,
+                    items,
+                );
+            } else {
+                official_tasks.abort_all();
+            }
+        }
+
         container.close_with(
             |engine| self.registry.weight_of(engine),
             &query_terms,
@@ -723,6 +758,49 @@ impl Searcher {
         response.answers.extend(answers);
         Metrics::incr(&self.metrics.results, response.results.len() as u64);
         response
+    }
+
+    /// Start the official-site lookup for the articles Wikipedia returned.
+    fn start_official_lookup(
+        &self,
+        request: &SearchRequest,
+        outcome: &EngineOutcome,
+        tasks: &mut tokio::task::JoinSet<Vec<SearchResult>>,
+    ) {
+        if !self.settings.search.official_sites
+            || !request.is_general_search()
+            || outcome.engine != "wikipedia"
+            || !tasks.is_empty()
+        {
+            return;
+        }
+        let Ok(items) = &outcome.items else {
+            return;
+        };
+        let articles: Vec<crate::official::Article> = items
+            .iter()
+            .filter_map(|item| match item {
+                EngineItem::Result(result) => crate::official::article_of(&result.url),
+                _ => None,
+            })
+            .take(crate::official::MAX_ARTICLES)
+            .collect();
+        if articles.is_empty() {
+            return;
+        }
+        let network = Arc::clone(&self.network);
+        let kinds = crate::official::kinds_for(&request.query.query_text());
+        let cache = Arc::clone(&self.cache);
+        tasks.spawn(async move {
+            crate::official::lookup_cached(
+                &network,
+                &cache,
+                &articles,
+                &kinds,
+                OFFICIAL_SITE_BUDGET,
+            )
+            .await
+        });
     }
 
     /// Run one engine, turning a panic into a recorded failure instead of
@@ -890,6 +968,7 @@ impl Searcher {
         engines: &[EngineHandle],
         request: &SearchRequest,
         deadline: Instant,
+        on_outcome: &(impl Fn(&EngineOutcome) + Sync),
     ) -> Vec<EngineOutcome> {
         use futures::StreamExt;
         let grace = Duration::try_from_secs_f64(self.settings.search.early_stop_grace.max(0.0))
@@ -898,6 +977,7 @@ impl Searcher {
         for (index, engine) in engines.iter().enumerate() {
             futures.push(async move {
                 let outcome = self.run_engine_catching(engine, request, deadline).await;
+                on_outcome(&outcome);
                 (index, outcome)
             });
         }
@@ -1629,6 +1709,41 @@ mod orchestration_tests {
 
     fn searcher_for_routes(engine: EngineHandle) -> Searcher {
         searcher(vec![engine])
+    }
+
+    #[tokio::test]
+    async fn official_lookups_are_started_once_and_respect_source_selection() {
+        let mut searcher = searcher(vec![]);
+        let outcome = EngineOutcome {
+            engine: "wikipedia".to_string(),
+            weight: 1.0,
+            items: Ok(vec![EngineItem::Result(SearchResult::new(
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "Rust",
+            ))]),
+            elapsed: Duration::ZERO,
+            suspended: false,
+            reason: None,
+        };
+        let request = SearchRequest::new(query("rust", &searcher.registry));
+
+        // SafeRustXNG ships with official_sites disabled by default.
+        let mut tasks = tokio::task::JoinSet::new();
+        searcher.start_official_lookup(&request, &outcome, &mut tasks);
+        assert!(tasks.is_empty());
+
+        Arc::make_mut(&mut searcher.settings).search.official_sites = true;
+        let mut tasks = tokio::task::JoinSet::new();
+        searcher.start_official_lookup(&request, &outcome, &mut tasks);
+        searcher.start_official_lookup(&request, &outcome, &mut tasks);
+        assert_eq!(tasks.len(), 1);
+        drop(tasks);
+
+        let mut request = request;
+        request.engines = vec!["wikipedia".to_string(), "wikidata".to_string()];
+        let mut tasks = tokio::task::JoinSet::new();
+        searcher.start_official_lookup(&request, &outcome, &mut tasks);
+        assert!(tasks.is_empty());
     }
 
     #[tokio::test]

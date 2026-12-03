@@ -73,6 +73,11 @@ dedup_fuzzy = false
 
 # クエリがサイト名を指すとき、そのサイト内検索（site: 付き）を二段目として実行する。
 site_scoped_retry = false
+# Wikipedia の上位記事に対して Wikidata Query Service へ公式サイト（P856 等）を
+# 問い合わせて結果に加える。追加の発信先が増えるため SafeRustXNG の既定は false。
+official_sites = false
+official_sites_weight = 1.0
+official_sites_wait_ms = 400
 
 # 意味（埋め込み）リランキング。
 # OpenAI 互換の embeddings エンドポイントを指す（tools/embed_server.py または外部の embeddings API）。

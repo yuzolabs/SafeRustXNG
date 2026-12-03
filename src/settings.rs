@@ -399,6 +399,16 @@ pub struct Search {
     pub local_index_path: String,
     /// Set false to keep the index on disk but out of the ranking.
     pub local_index_merge: bool,
+    /// Add the official website (Wikidata P856) of the top Wikipedia articles
+    /// a general search found. One request to the Wikidata Query Service.
+    /// Off by default in SafeRustXNG so searches do not send article titles to
+    /// an extra endpoint unless explicitly enabled.
+    pub official_sites: bool,
+    /// Weight of those official-site results in the merge.
+    pub official_sites_weight: f64,
+    /// How long the merge waits for that lookup once the engines are done,
+    /// in milliseconds.
+    pub official_sites_wait_ms: u64,
     /// How many extra result pages of the paging engines to merge into the
     /// answer. 0 (the default) only uses page 1; 1 adds page 2, and so on.
     pub deep_pages: u32,
@@ -539,6 +549,9 @@ impl Default for Search {
             embedding_model: "BAAI/bge-small-en-v1.5".into(),
             local_index_path: String::new(),
             local_index_merge: true,
+            official_sites: false,
+            official_sites_weight: 1.0,
+            official_sites_wait_ms: 400,
             deep_pages: 0,
             site_scoped_retry: false,
             authority_weight: 8.0,
