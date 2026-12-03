@@ -1,0 +1,254 @@
+openapi: 3.1.0
+info:
+  title: SafeRustXNG HTTP API
+  version: "0.26.0"
+  description: |
+    SafeRustXNG の HTTP API のうち、機械可読な JSON・運用エンドポイントを中心に記述する。
+    成功時の `/search?format=json` は SearXNG 互換。エラー本文は要求フォーマットに従う
+    （json は `{"error": "..."}`、csv/rss/画像プロキシは text/plain、html はテンプレート）。
+    SafeRustXNG は結果ページの HTML 本文取得（`include_raw_content` / `raw_content`）や
+    `/scrape`・`/crawl`・`/map`・`/extract`・`/mcp` を提供しない。
+    この仕様は実装の説明であり、提供元プロバイダーの利用条件を保証しない。
+  license:
+    name: AGPL-3.0-or-later
+servers:
+  - url: http://127.0.0.1:29483
+    description: 既定の loopback バインド
+components:
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: 人が読む理由。
+    SearchResult:
+      type: object
+      required: [url, title]
+      properties:
+        url: { type: string }
+        title: { type: string }
+        content: { type: string }
+        engine: { type: string }
+        engines: { type: array, items: { type: string } }
+        score: { type: number }
+        relevance_score: { type: number }
+        merged_sources: { type: array, items: { type: string } }
+        category: { type: string }
+    SearchResponse:
+      type: object
+      properties:
+        query: { type: string }
+        number_of_results: { type: integer }
+        results:
+          type: array
+          items: { $ref: '#/components/schemas/SearchResult' }
+        suggestions: { type: array, items: { type: string } }
+        unresponsive_engines:
+          type: array
+          items: { type: array, items: { type: string } }
+        suspended_engines:
+          type: array
+          description: 休止中エンジンの理由と残り秒数（拡張項目）。空なら省略される。
+          items: { $ref: '#/components/schemas/SuspendedEngine' }
+    SuspendedEngine:
+      type: object
+      required: [engine, reason, seconds_remaining]
+      properties:
+        engine: { type: string }
+        reason: { type: string }
+        seconds_remaining: { type: integer, minimum: 0, description: 切り上げた残り秒数 }
+    EngineStats:
+      type: object
+      required: [requests, results, errors, timeouts, http_errors, total_time]
+      properties:
+        requests: { type: integer, minimum: 0 }
+        results: { type: integer, minimum: 0 }
+        errors: { type: integer, minimum: 0 }
+        timeouts: { type: integer, minimum: 0 }
+        http_errors: { type: integer, minimum: 0 }
+        total_time: { type: number, minimum: 0, description: 応答時間の合計秒数 }
+    EngineSnapshot:
+      type: object
+      required: [engine, stats, consecutive_failures, suspended, suspended_for, resting, resting_for, circuit, circuit_open_for, circuit_failure_ratio, circuit_samples]
+      properties:
+        engine: { type: string }
+        stats: { $ref: '#/components/schemas/EngineStats' }
+        consecutive_failures: { type: integer, minimum: 0 }
+        suspended: { type: boolean }
+        suspended_for: { type: number, minimum: 0, description: 休止の残り秒数 }
+        suspension_reason: { type: [string, "null"] }
+        resting: { type: boolean, description: 空結果の連続で一時的に外れている }
+        resting_for: { type: number, minimum: 0, description: 空結果による休みの残り秒数 }
+        circuit:
+          type: string
+          enum: [closed, open, half_open]
+        circuit_open_for: { type: number, minimum: 0, description: half-open 試行までの秒数 }
+        circuit_failure_ratio: { type: number, minimum: 0, maximum: 1 }
+        circuit_samples: { type: integer, minimum: 0 }
+    Readiness:
+      type: object
+      required: [ready, engines, local_index, reasons]
+      properties:
+        ready: { type: boolean }
+        engines: { type: integer, minimum: 0 }
+        local_index: { type: boolean }
+        reasons:
+          type: array
+          items: { type: string }
+  parameters:
+    Q:
+      name: q
+      in: query
+      required: false
+      schema: { type: string, maxLength: 2048 }
+      description: 検索語。空なら 400。2048 文字を超えると 400。
+paths:
+  /search:
+    get:
+      summary: Search
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - { name: format, in: query, schema: { type: string, enum: [html, json, csv, rss] }, description: "既定 html。instance の search.formats に無ければ 400。" }
+        - { name: categories, in: query, schema: { type: string }, description: カンマ区切り }
+        - { name: category, in: query, schema: { type: string } }
+        - { name: engines, in: query, schema: { type: string }, description: カンマ区切りの検索元名 }
+        - { name: engine, in: query, schema: { type: string } }
+        - { name: language, in: query, schema: { type: string } }
+        - { name: locale, in: query, schema: { type: string } }
+        - { name: pageno, in: query, schema: { type: integer, minimum: 1, maximum: 1000 }, description: "1..=1000。超過は 400（engine の offset 演算を守るため）。" }
+        - { name: safesearch, in: query, schema: { type: integer, minimum: 0, maximum: 2 } }
+        - { name: time_range, in: query, schema: { type: string } }
+        - { name: timeout_limit, in: query, schema: { type: number, exclusiveMinimum: 0 }, description: 有限値のみ。上限は aggregator::MAX_TIMEOUT_LIMIT。 }
+        - { name: strict_engines, in: query, schema: { type: string, enum: ['0', '1', 'true', 'false', 'on', 'off', 'yes', 'no'] }, description: "未知の engine 名を 400 にする（既定は SearXNG 互換のフォールバック）。" }
+        - { name: max_results, in: query, schema: { type: integer, minimum: 1, maximum: 200 } }
+        - { name: include_domains, in: query, schema: { type: string } }
+        - { name: exclude_domains, in: query, schema: { type: string } }
+        - { name: full, in: query, schema: { type: string }, description: "1 で timings などを含む詳細 JSON。" }
+        - { name: strategy, in: query, schema: { type: string, enum: [parallel, staged] } }
+      responses:
+        '200':
+          description: 検索結果
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SearchResponse' }
+        '400':
+          description: 入力不正（format 不正、q 空、q 過長、pageno 超過、timeout_limit 不正、language 不正、engine エラー）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: limiter（server.limiter 有効時）。Retry-After 付き。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    post:
+      summary: Search（フォーム送信）
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema: { type: object, additionalProperties: { type: string } }
+      responses:
+        '200': { description: get と同じ }
+        '400': { description: get と同じ }
+  /autocompleter:
+    get:
+      summary: 検索候補
+      description: 既知のバックエンド（duckduckgo / wikipedia / mwmbl）だけを対象にし、全体 5 秒で打ち切る。limiter の対象。
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - { name: backend, in: query, schema: { type: string }, description: カンマ区切り。未知の名前は無視される。 }
+        - { name: locale, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: 候補の配列
+          content:
+            application/json:
+              schema: { type: array, items: { type: string } }
+        '429':
+          description: limiter
+  /research:
+    get:
+      summary: 深掘り調査（エンジン要約ベース）
+      description: |
+        サブクエリ計画 → 検索 → エンジン要約（`content`）の集約 →（LLM 設定時）引用付きレポート。
+        結果ページの HTML 本文取得は行わない。
+        全体期限 research.deadline（既定 120 秒）、同時実行 research.max_concurrency（既定 2）。
+      parameters:
+        - $ref: '#/components/parameters/Q'
+        - { name: max_queries, in: query, schema: { type: integer, minimum: 1, maximum: 10 } }
+        - { name: max_sources, in: query, schema: { type: integer, minimum: 1, maximum: 50 } }
+      responses:
+        '200': { description: 証拠バンドルと任意のレポート }
+        '400':
+          description: q が空
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: limiter または同時実行超過
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '504':
+          description: research.deadline 超過
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /healthz:
+    get:
+      summary: プロセスの生存確認
+      responses:
+        '200':
+          description: 常に "OK"（上流の可用性は示さない）
+          content:
+            text/plain:
+              schema: { type: string }
+  /readyz:
+    get:
+      summary: 検索可能性の確認
+      description: 構成された検索元（engines 数）またはローカル索引の有無を返す。どちらも無ければ 503。外部への問い合わせはしない。
+      responses:
+        '200':
+          description: 検索できる構成
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Readiness' }
+        '503':
+          description: 検索元が無い
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Readiness' }
+  /config:
+    get:
+      summary: 公開設定と有効なエンジン一覧
+      responses:
+        '200':
+          description: JSON
+  /stats:
+    get:
+      summary: 実行統計（HTML）
+      responses:
+        '200': { description: 統計ページ }
+  /stats/errors:
+    get:
+      summary: エンジン状態とエラー統計（JSON）
+      description: "`/stats` に表示するものと同じエンジン状態を機械可読な配列で返す。休止、空結果による待機、サーキットブレーカーの状態を監視や運用スクリプトから読める。"
+      responses:
+        '200':
+          description: 全設定エンジンの状態
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/EngineSnapshot' }
+  /metrics:
+    get:
+      summary: Prometheus / OpenMetrics 形式のメトリクス
+      responses:
+        '200':
+          description: OpenMetrics テキスト
+          content:
+            text/plain:
+              schema: { type: string }
