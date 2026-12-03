@@ -52,6 +52,10 @@ formats = ["html", "csv", "json", "rss"]
 strategy = "parallel"
 staged_tier = 8
 staged_min_results = 10
+# parallel 検索で、結果が目標数に達したあと次の応答を待つ猶予（秒）。
+# 応答しないエンジンが検索全体を timeout_limit まで引き延ばすのを防ぐ。
+# 0 で従来どおり全エンジンの完了を待つ。
+early_stop_grace = 0.75
 # URL/タイトルにクエリ語が含まれる結果をどれだけ押し上げるか（0=上流の位置融合のみ）。
 relevance_weight = 4.0
 
@@ -79,6 +83,9 @@ embedding_topk = 25
 SearxEngineAccessDenied = 3600
 SearxEngineCaptcha = 3600
 SearxEngineTooManyRequests = 300
+# 連続 2 回タイムアウトしたエンジンを休ませる秒数。既定 0（無効）。
+# 遅いエンジンは early_stop_grace で打ち切るため、休止は必須ではない。
+SearxEngineTimeout = 0
 cf_SearxEngineCaptcha = 3600
 cf_SearxEngineAccessDenied = 3600
 recaptcha_SearxEngineCaptcha = 3600

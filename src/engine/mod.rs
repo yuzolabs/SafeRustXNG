@@ -196,7 +196,16 @@ impl FailureKind {
             Self::AccessDenied => Some("SearxEngineAccessDenied"),
             Self::Captcha => Some("SearxEngineCaptcha"),
             Self::TooManyRequests => Some("SearxEngineTooManyRequests"),
+            Self::Timeout => Some("SearxEngineTimeout"),
             _ => None,
+        }
+    }
+
+    /// Whether this failure has to repeat before it suspends the engine.
+    pub fn starts_suspension(self, consecutive_failures: u64) -> bool {
+        match self {
+            Self::Timeout => consecutive_failures >= 2,
+            _ => self.suspension_key().is_some(),
         }
     }
 

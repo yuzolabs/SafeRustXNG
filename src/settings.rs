@@ -355,6 +355,9 @@ pub struct Search {
     pub staged_tier: usize,
     /// The staged strategy stops starting new tiers at this many results.
     pub staged_min_results: usize,
+    /// Seconds a parallel search keeps waiting once enough results arrived and
+    /// another engine is still running. 0 disables early stop.
+    pub early_stop_grace: f64,
     /// Strength of the URL/title query-term signal blended into the ranking.
     /// 0 keeps pure upstream position fusion; higher values lift the page that
     /// actually matches the query the way a neural ranker does.
@@ -478,6 +481,9 @@ impl Default for Search {
         suspended_times.insert("SearxEngineCaptcha".into(), 3_600);
         // A 429 usually clears in minutes; repeated 429s still climb the ladder.
         suspended_times.insert("SearxEngineTooManyRequests".into(), 300);
+        // A timeout is cut short by the search deadline and the bounded
+        // parallel wait, so resting is not needed by default.
+        suspended_times.insert("SearxEngineTimeout".into(), 0);
         suspended_times.insert("cf_SearxEngineCaptcha".into(), 3_600);
         suspended_times.insert("cf_SearxEngineAccessDenied".into(), 3_600);
         suspended_times.insert("recaptcha_SearxEngineCaptcha".into(), 3_600);
@@ -498,6 +504,7 @@ impl Default for Search {
             strategy: SearchStrategy::Parallel,
             staged_tier: 8,
             staged_min_results: 10,
+            early_stop_grace: 0.75,
             relevance_weight: 4.0,
             embedding_url: String::new(),
             embedding_model: "BAAI/bge-small-en-v1.5".into(),
@@ -994,6 +1001,14 @@ impl Settings {
         {
             return Err(SettingsError::Validation(
                 "search.timeout_limit must be a finite positive duration".into(),
+            ));
+        }
+        if !self.search.early_stop_grace.is_finite()
+            || self.search.early_stop_grace < 0.0
+            || std::time::Duration::try_from_secs_f64(self.search.early_stop_grace).is_err()
+        {
+            return Err(SettingsError::Validation(
+                "search.early_stop_grace must be a finite non-negative duration".into(),
             ));
         }
         if self.outgoing.request_timeout <= 0.0 || self.outgoing.max_request_timeout <= 0.0 {
@@ -1856,6 +1871,24 @@ engines:
         assert_eq!(clamped.effective_failure_ratio(), 1.0);
         assert_eq!(clamped.effective_open_seconds(), 1);
         assert_eq!(clamped.effective_max_open_seconds(), 1);
+    }
+
+    #[test]
+    fn early_stop_grace_must_be_finite_nonnegative_and_representable() {
+        let mut valid = Settings::defaults();
+        valid.search.early_stop_grace = 0.0;
+        valid.validate().expect("zero is a valid grace period");
+
+        for value in ["-1.0", "inf", "-inf", "nan", "1e300"] {
+            let settings = merged_toml(&format!("[search]\nearly_stop_grace = {value}\n"));
+            let error = settings
+                .validate()
+                .expect_err("invalid early_stop_grace must be rejected");
+            assert_eq!(
+                error.to_string(),
+                "invalid settings: search.early_stop_grace must be a finite non-negative duration"
+            );
+        }
     }
 
     #[test]

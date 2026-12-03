@@ -355,6 +355,12 @@ impl Searcher {
             )
             .unwrap_or(Duration::from_millis(100));
         let outcomes = match request.strategy {
+            crate::settings::SearchStrategy::Parallel
+                if self.settings.search.early_stop_grace > 0.0 =>
+            {
+                self.run_parallel_bounded(&engines, &request, deadline)
+                    .await
+            }
             crate::settings::SearchStrategy::Parallel => {
                 futures::future::join_all(
                     engines
@@ -661,6 +667,68 @@ impl Searcher {
             .parse(&response, &request.query)
             .map_err(|error| FailureKind::from(&error))?;
         check_quality(engine.name(), &request.query, items)
+    }
+
+    /// Run every engine at once, stopping past `early_stop_grace` once enough
+    /// results have already been collected.
+    async fn run_parallel_bounded(
+        &self,
+        engines: &[EngineHandle],
+        request: &SearchRequest,
+        deadline: Instant,
+    ) -> Vec<EngineOutcome> {
+        use futures::StreamExt;
+        let grace = Duration::try_from_secs_f64(self.settings.search.early_stop_grace.max(0.0))
+            .unwrap_or(Duration::ZERO);
+        let mut futures = futures::stream::FuturesUnordered::new();
+        for (index, engine) in engines.iter().enumerate() {
+            futures.push(async move {
+                let outcome = self.run_engine(engine, request, deadline).await;
+                (index, outcome)
+            });
+        }
+        let mut done: Vec<Option<EngineOutcome>> = (0..engines.len()).map(|_| None).collect();
+        let mut last_answer: Option<Instant> = None;
+        let target = self.settings.search.staged_min_results.max(1);
+        let mut collected = 0usize;
+        loop {
+            let next = match last_answer.filter(|_| collected >= target) {
+                Some(answer) => {
+                    let left = grace.saturating_sub(answer.elapsed());
+                    if left.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(left, futures.next()).await {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    }
+                }
+                None => futures.next().await,
+            };
+            let Some((index, outcome)) = next else {
+                break;
+            };
+            if outcome.elapsed > Duration::ZERO {
+                last_answer = Some(Instant::now());
+            }
+            if let Ok(items) = &outcome.items {
+                collected += items.len();
+            }
+            done[index] = Some(outcome);
+        }
+        done.into_iter()
+            .enumerate()
+            .map(|(index, outcome)| {
+                outcome.unwrap_or_else(|| EngineOutcome {
+                    engine: engines[index].name().to_string(),
+                    weight: engines[index].weight(),
+                    items: Err(FailureKind::Timeout),
+                    elapsed: Duration::ZERO,
+                    suspended: false,
+                    reason: None,
+                })
+            })
+            .collect()
     }
 
     /// Start engines tier by tier and stop once enough results were collected.
@@ -1079,6 +1147,7 @@ mod orchestration_tests {
         meta: EngineMeta,
         results: usize,
         build_error: bool,
+        delay: Option<Duration>,
     }
 
     impl FakeEngine {
@@ -1102,6 +1171,26 @@ mod orchestration_tests {
                 meta,
                 results,
                 build_error,
+                delay: None,
+            })
+        }
+
+        fn slow(name: &str, categories: &[&str], results: usize, delay: Duration) -> EngineHandle {
+            let config = crate::settings::EngineConfig::new(name, "fake", name, categories);
+            let mut meta = EngineMeta::from_config(
+                &config,
+                crate::engine::EngineDefaults {
+                    categories: &["general"],
+                    shortcut: "fake",
+                    ..Default::default()
+                },
+            );
+            meta.categories = categories.iter().map(|c| (*c).to_string()).collect();
+            std::sync::Arc::new(Self {
+                meta,
+                results,
+                build_error: false,
+                delay: Some(delay),
             })
         }
     }
@@ -1109,6 +1198,29 @@ mod orchestration_tests {
     impl Engine for FakeEngine {
         fn meta(&self) -> &EngineMeta {
             &self.meta
+        }
+        fn is_offline(&self) -> bool {
+            self.delay.is_some()
+        }
+        fn search_offline(
+            &self,
+            _query: &Query,
+            _pageno: u32,
+        ) -> Result<Vec<EngineItem>, EngineError> {
+            if let Some(delay) = self.delay {
+                std::thread::sleep(delay);
+            }
+            if self.build_error {
+                return Err(EngineError::Message("boom".into()));
+            }
+            Ok((0..self.results)
+                .map(|index| {
+                    EngineItem::Result(SearchResult::new(
+                        format!("https://example.com/{}/{index}", self.meta.name),
+                        format!("{} result {index}", self.meta.name),
+                    ))
+                })
+                .collect())
         }
         fn build_request(&self, query: &Query, _pageno: u32) -> Result<EngineRequest, EngineError> {
             if self.build_error {
@@ -1285,6 +1397,58 @@ mod orchestration_tests {
             response.redirect_url.as_deref(),
             Some("https://www.youtube.com/results?search_query=cats")
         );
+    }
+
+    #[tokio::test]
+    async fn straggler_is_cut_past_early_stop_grace_once_target_is_met() {
+        let mut searcher = searcher(vec![
+            FakeEngine::slow("fast", &["general"], 10, Duration::from_millis(10)),
+            FakeEngine::slow("hung", &["general"], 5, Duration::from_secs(2)),
+        ]);
+        Arc::make_mut(&mut searcher.settings)
+            .search
+            .early_stop_grace = 0.08;
+        Arc::make_mut(&mut searcher.settings)
+            .search
+            .staged_min_results = 10;
+        let mut request = SearchRequest::new(query("cats", &searcher.registry));
+        request.timeout_limit = Some(3.0);
+
+        let started = Instant::now();
+        let response = searcher.search(request).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "search waited for the straggler: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(response.engines, ["fast", "hung"]);
+        assert_eq!(response.results.len(), 10);
+        assert!(
+            response
+                .unresponsive_engines
+                .iter()
+                .any(|entry| entry.engine == "hung" && entry.error_type == "timeout")
+        );
+    }
+
+    #[tokio::test]
+    async fn sparse_results_wait_beyond_grace_for_slower_engines() {
+        let mut searcher = searcher(vec![
+            FakeEngine::slow("fast", &["general"], 1, Duration::from_millis(10)),
+            FakeEngine::slow("steady", &["general"], 5, Duration::from_millis(120)),
+        ]);
+        Arc::make_mut(&mut searcher.settings)
+            .search
+            .early_stop_grace = 0.03;
+        Arc::make_mut(&mut searcher.settings)
+            .search
+            .staged_min_results = 10;
+        let mut request = SearchRequest::new(query("cats", &searcher.registry));
+        request.timeout_limit = Some(2.0);
+
+        let response = searcher.search(request).await;
+        assert_eq!(response.results.len(), 6);
+        assert!(response.unresponsive_engines.is_empty());
     }
 
     #[tokio::test]
