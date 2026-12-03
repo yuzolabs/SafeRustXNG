@@ -60,6 +60,13 @@ impl AppState {
     }
 }
 
+/// Largest request body accepted by any endpoint.
+///
+/// `/search` (POST form) and `/preferences` carry a few hundred bytes; the
+/// 2 MiB default from axum is far more than either endpoint parses, and an
+/// oversized upload would be buffered before it is rejected.
+const MAX_REQUEST_BODY: usize = 64 * 1024;
+
 /// The router of the instance.
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -87,7 +94,50 @@ pub fn router(state: AppState) -> Router {
         .route("/favicon.ico", get(handlers::favicon))
         .route("/static/style.css", get(handlers::style))
         .fallback(handlers::not_found)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY))
+        // Extractor rejections (body too large, malformed query) are rendered
+        // by axum as plain text before a handler runs; a JSON caller should
+        // still receive JSON.
+        .layer(axum::middleware::from_fn(format_extractor_errors))
         .with_state(state)
+}
+
+/// Rewrite axum own rejections in the format the caller asked for.
+async fn format_extractor_errors(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let wants_json =
+        url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+            .any(|(name, value)| name == "format" && value == "json");
+    let response = next.run(request).await;
+    if !wants_json {
+        return response;
+    }
+    let status = response.status();
+    if !matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+    ) {
+        return response;
+    }
+    let plain_text = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/plain"));
+    if !plain_text {
+        return response;
+    }
+    let message = axum::body::to_bytes(response.into_body(), 8 * 1024)
+        .await
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| format!("request rejected with {status}"));
+    (status, axum::Json(serde_json::json!({ "error": message }))).into_response()
 }
 
 /// Render a template, turning errors into a 500 response.

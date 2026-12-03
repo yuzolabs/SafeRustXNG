@@ -17,6 +17,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::locales;
 
+/// Largest page number the HTTP API accepts.
+///
+/// `search.max_page = 0` means "no configured limit", but every engine
+/// multiplies the page number into an offset, so the entry point clamps to
+/// this value. Kept here so diagnostics and the web layer share one number.
+pub const MAX_PAGENO: u32 = 1000;
+
 /// The built-in defaults, embedded at compile time.
 pub const DEFAULT_SETTINGS: &str = include_str!("../settings.toml");
 

@@ -119,6 +119,14 @@ fn search_form(state: &AppState, headers: &HeaderMap, error: Option<String>) -> 
     })
 }
 
+/// Longest accepted query string, in characters.
+///
+/// The value bounds the URL every engine builds and the work done in query
+/// parsing; longer input is rejected with a 400 in the requested format.
+const MAX_QUERY_CHARS: usize = 2048;
+
+use crate::settings::MAX_PAGENO;
+
 /// Run a search and render it in the requested format.
 async fn run_search(
     state: AppState,
@@ -136,16 +144,25 @@ async fn run_search(
         .filter(|format| !format.is_empty())
         .unwrap_or_else(|| "html".to_string());
     if !settings.search.formats.contains(&format) {
-        return error_page(
+        return format_error(
             &state,
+            &format,
             StatusCode::BAD_REQUEST,
-            &format!("format {:?} is not enabled on this instance", format),
+            &format!("format {format:?} is not enabled on this instance"),
         );
     }
 
     let raw_query = params.q.clone().unwrap_or_default();
     if raw_query.trim().is_empty() {
-        return error_page(&state, StatusCode::BAD_REQUEST, "missing query");
+        return format_error(&state, &format, StatusCode::BAD_REQUEST, "missing query");
+    }
+    if raw_query.chars().count() > MAX_QUERY_CHARS {
+        return format_error(
+            &state,
+            &format,
+            StatusCode::BAD_REQUEST,
+            &format!("query is too long: the limit is {MAX_QUERY_CHARS} characters"),
+        );
     }
 
     let mut query = SearchQuery::parse(
@@ -168,14 +185,7 @@ async fn run_search(
                 "timeout_limit must be a finite number of seconds greater than 0 and at most {}",
                 crate::aggregator::MAX_TIMEOUT_LIMIT
             );
-            if format == "json" {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    axum::Json(serde_json::json!({"error": message})),
-                )
-                    .into_response();
-            }
-            return error_page(&state, StatusCode::BAD_REQUEST, &message);
+            return format_error(&state, &format, StatusCode::BAD_REQUEST, &message);
         }
         query.timeout_limit = Some(timeout_limit);
     }
@@ -192,11 +202,17 @@ async fn run_search(
     } else {
         preferences.max_page
     };
-    if max_page > 0 && query.pageno > max_page {
-        return error_page(
+    let page_limit = if max_page > 0 {
+        max_page.min(MAX_PAGENO)
+    } else {
+        MAX_PAGENO
+    };
+    if query.pageno > page_limit {
+        return format_error(
             &state,
+            &format,
             StatusCode::BAD_REQUEST,
-            &format!("page number is out of range: {max_page} is the maximum number of pages"),
+            &format!("page number is out of range: {page_limit} is the maximum number of pages"),
         );
     }
 
@@ -211,8 +227,11 @@ async fn run_search(
     };
 
     let user = user_info(&headers);
-    if let Some(response) = limiter_response(&state, state.limiter.check(peer.0, &headers, &format))
-    {
+    if let Some(response) = limiter_response(
+        &state,
+        &format,
+        state.limiter.check(peer.0, &headers, &format),
+    ) {
         return response;
     }
 
@@ -243,7 +262,7 @@ async fn run_search(
 
     let response = searcher.search(request).await;
     if let Some(error) = &response.error {
-        return error_page(&state, StatusCode::BAD_REQUEST, error);
+        return format_error(&state, &format, StatusCode::BAD_REQUEST, error);
     }
     if let Some(url) = response.redirect_url.clone() {
         return Redirect::to(&url).into_response();
@@ -898,10 +917,13 @@ pub async fn research(
 ) -> Response {
     let question = params.q.clone().unwrap_or_default();
     if question.trim().is_empty() {
-        return error_page(&state, StatusCode::BAD_REQUEST, "missing question");
+        return format_error(&state, "json", StatusCode::BAD_REQUEST, "missing question");
     }
-    if let Some(response) = limiter_response(&state, state.limiter.check(peer.0, &headers, "json"))
-    {
+    if let Some(response) = limiter_response(
+        &state,
+        "json",
+        state.limiter.check(peer.0, &headers, "json"),
+    ) {
         return response;
     }
     let settings = state.settings();
@@ -970,7 +992,11 @@ pub async fn not_found(State(state): State<AppState>) -> Response {
 }
 
 /// Render a rejected request's limiter response.
-fn limiter_response(state: &AppState, verdict: LimiterVerdict) -> Option<Response> {
+pub(super) fn limiter_response(
+    state: &AppState,
+    format: &str,
+    verdict: LimiterVerdict,
+) -> Option<Response> {
     let (retry_after, message, set_cookie) = match verdict {
         LimiterVerdict::Allow => return None,
         LimiterVerdict::Blocked {
@@ -984,7 +1010,7 @@ fn limiter_response(state: &AppState, verdict: LimiterVerdict) -> Option<Respons
         } => (retry_after, message, Some(set_cookie)),
         LimiterVerdict::Redirect => return Some(Redirect::to("/").into_response()),
     };
-    let mut response = error_page(state, StatusCode::TOO_MANY_REQUESTS, &message);
+    let mut response = format_error(state, format, StatusCode::TOO_MANY_REQUESTS, &message);
     if retry_after > 0
         && let Ok(value) = axum::http::HeaderValue::from_str(&retry_after.to_string())
     {
@@ -996,6 +1022,23 @@ fn limiter_response(state: &AppState, verdict: LimiterVerdict) -> Option<Respons
         response.headers_mut().append(header::SET_COOKIE, value);
     }
     Some(response)
+}
+
+/// Render a rejected request in the format the caller asked for.
+///
+/// A JSON client cannot read an HTML error page, so the reason has to travel
+/// in the body contract the request selected. HTML stays the default.
+fn format_error(state: &AppState, format: &str, status: StatusCode, message: &str) -> Response {
+    match format {
+        "json" => (status, axum::Json(serde_json::json!({ "error": message }))).into_response(),
+        "csv" | "rss" | "plain" => (
+            status,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            message.to_string(),
+        )
+            .into_response(),
+        _ => error_page(state, status, message),
+    }
 }
 
 fn error_page(state: &AppState, status: StatusCode, message: &str) -> Response {
