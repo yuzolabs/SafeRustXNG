@@ -260,6 +260,13 @@ shortcut = "cr"
 categories = ["science", "scientific publications"]
 
 [[engines]]
+name = "cinii"
+engine = "cinii"
+disabled = true
+shortcut = "ci"
+categories = ["science", "scientific publications"]
+
+[[engines]]
 name = "semantic scholar"
 engine = "semantic_scholar"
 shortcut = "se"
@@ -808,6 +815,16 @@ engine = "pubmed"
 shortcut = "pub"
 categories = ["science", "scientific publications"]
 paging = true
+
+[[engines]]
+name = "qiita"
+engine = "qiita"
+disabled = true
+shortcut = "qi"
+categories = ["it"]
+paging = true
+# Unauthenticated requests are limited to 60/hour; set api_key (a personal
+# access token) to raise the limit to 1,000/hour.
 
 [[engines]]
 name = "repology"

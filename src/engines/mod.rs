@@ -17,6 +17,7 @@ pub mod cachy_os;
 pub mod ccc_media;
 pub mod chatnoir;
 pub mod chinaso;
+pub mod cinii;
 pub mod cloudflareai;
 pub mod core;
 pub mod crates;
@@ -100,6 +101,7 @@ pub mod podchaser;
 pub mod postgresql;
 pub mod public_domain_image_archive;
 pub mod pubmed;
+pub mod qiita;
 pub mod r360search_videos;
 pub mod radio_browser;
 pub mod recoll;
@@ -152,6 +154,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
     let handle: EngineHandle = match config.engine.as_str() {
         "arxiv" => arxiv::Arxiv::from_config(config)?,
         "crates" => crates::Crates::from_config(config)?,
+        "cinii" => cinii::Cinii::from_config(config)?,
         "crossref" => crossref::Crossref::from_config(config)?,
         "dailymotion" => dailymotion::Dailymotion::from_config(config)?,
         "deezer" => deezer::Deezer::from_config(config)?,
@@ -215,6 +218,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "iconify" => iconify::Iconify::from_config(config)?,
         "jisho" => jisho::Jisho::from_config(config)?,
         "pubmed" => pubmed::PubMed::from_config(config)?,
+        "qiita" => qiita::Qiita::from_config(config)?,
         "repology" => repology::Repology::from_config(config)?,
         "wolframalpha_api" => wolframalpha_api::WolframAlphaApi::from_config(config)?,
         "currency_convert" => currency_convert::CurrencyConvert::from_config(config)?,
