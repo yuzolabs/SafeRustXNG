@@ -208,6 +208,9 @@ pub struct Searcher {
     pub local_index: Option<Arc<crate::localindex::LocalIndex>>,
 }
 
+/// Extra weight for a source the query names ("... arxiv", "... npm").
+const ROUTED_WEIGHT: f64 = 2.0;
+
 /// Open the configured local index, if any.
 fn open_local_index(settings: &Settings) -> Option<Arc<crate::localindex::LocalIndex>> {
     let path = settings.search.local_index_path.trim();
@@ -321,6 +324,103 @@ impl Searcher {
         response
     }
 
+    /// Specialised engines a general search names by their own name
+    /// ("attention is all you need arxiv", "tokio-rs tokio github"), with the
+    /// request they should get: the same query without the site's name.
+    /// Only engines of developer and science categories are routed, so a
+    /// common word that happens to be an engine name does not add requests.
+    fn site_routes(
+        &self,
+        request: &SearchRequest,
+        selected: &[EngineHandle],
+    ) -> Option<(Vec<EngineHandle>, SearchRequest)> {
+        const ROUTABLE: &[&str] = &[
+            "it",
+            "repos",
+            "packages",
+            "q&a",
+            "science",
+            "scientific publications",
+        ];
+        const MAX_ROUTED: usize = 2;
+        if !request.is_general_search() {
+            return None;
+        }
+        let words: Vec<String> = request
+            .query
+            .user_query_parts
+            .iter()
+            .map(|word| word.to_lowercase())
+            .collect();
+        let mut routed: Vec<EngineHandle> = Vec::new();
+        let mut matched: Vec<usize> = Vec::new();
+        for engine in self.registry.iter() {
+            if routed.len() >= MAX_ROUTED {
+                break;
+            }
+            let name = engine.name().to_lowercase();
+            if request
+                .disabled_engines
+                .iter()
+                .any(|disabled| disabled.eq_ignore_ascii_case(&name))
+                || selected.iter().any(|known| known.name() == engine.name())
+                || !engine.categories().iter().any(|category| {
+                    ROUTABLE.contains(&crate::categories::normalize(category).as_str())
+                })
+            {
+                continue;
+            }
+            let name_words: Vec<&str> = name.split_whitespace().collect();
+            if name_words.is_empty() || name.chars().count() < 3 || words.len() <= name_words.len()
+            {
+                continue;
+            }
+            let found = words
+                .windows(name_words.len())
+                .position(|window| window.iter().zip(&name_words).all(|(a, b)| a == b));
+            if let Some(start) = found {
+                routed.push(engine.clone());
+                matched.extend(start..start + name_words.len());
+            }
+        }
+        if routed.is_empty() {
+            return None;
+        }
+        // Words that only say what kind of thing is wanted ("serde crate",
+        // "react package") match unrelated entries inside the source itself.
+        const KIND_WORDS: &[&str] = &[
+            "crate",
+            "crates",
+            "package",
+            "packages",
+            "repo",
+            "repository",
+            "library",
+            "paper",
+        ];
+        let kept: Vec<String> = request
+            .query
+            .user_query_parts
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !matched.contains(index))
+            .map(|(_, word)| word.clone())
+            .collect();
+        let without_kind: Vec<String> = kept
+            .iter()
+            .filter(|word| !KIND_WORDS.contains(&word.to_lowercase().as_str()))
+            .cloned()
+            .collect();
+        let mut routed_request = request.clone();
+        routed_request.query.user_query_parts = if without_kind.is_empty() {
+            kept
+        } else {
+            without_kind
+        };
+        routed_request.query.raw = routed_request.query.full_query();
+        Some((routed, routed_request))
+    }
+
     async fn search_inner(&self, mut request: SearchRequest) -> SearchResponse {
         Metrics::incr(&self.metrics.searches, 1);
         let context = PluginContext {
@@ -354,7 +454,7 @@ impl Searcher {
                 return response;
             }
         }
-        let engines = self.select_engines(&request);
+        let mut engines = self.select_engines(&request);
         if request.strict_engines {
             let explicit = request.explicit_engines();
             let unknown: Vec<&str> = explicit
@@ -371,6 +471,12 @@ impl Searcher {
             response.error = Some("no engine selected for this request".to_string());
             return response;
         }
+        // Some upstream online processors only apply when the query carries
+        // their own syntax (for example currency conversion or a translation
+        // language pair). Skip those engines before requests and failure
+        // accounting instead of reporting an unrelated general query as an
+        // engine failure.
+        engines.retain(|engine| engine.is_applicable(&request.query));
 
         // 全 engine の完了を待つ（join_all）。
         //
@@ -386,25 +492,48 @@ impl Searcher {
                     .max(0.1),
             )
             .unwrap_or(Duration::from_millis(100));
-        let outcomes = match request.strategy {
-            crate::settings::SearchStrategy::Parallel
-                if self.settings.search.early_stop_grace > 0.0 =>
-            {
-                self.run_parallel_bounded(&engines, &request, deadline)
+        // A general search that names a specialised source ("... arxiv",
+        // "... github") also asks that source, without the site's name.
+        let routed = self.site_routes(&request, &engines);
+        let main = async {
+            match request.strategy {
+                crate::settings::SearchStrategy::Parallel
+                    if self.settings.search.early_stop_grace > 0.0 =>
+                {
+                    self.run_parallel_bounded(&engines, &request, deadline)
+                        .await
+                }
+                crate::settings::SearchStrategy::Parallel => {
+                    futures::future::join_all(
+                        engines
+                            .iter()
+                            .map(|engine| self.run_engine_catching(engine, &request, deadline)),
+                    )
                     .await
-            }
-            crate::settings::SearchStrategy::Parallel => {
-                futures::future::join_all(
-                    engines
-                        .iter()
-                        .map(|engine| self.run_engine_catching(engine, &request, deadline)),
-                )
-                .await
-            }
-            crate::settings::SearchStrategy::Staged => {
-                self.run_staged(&engines, &request, deadline).await
+                }
+                crate::settings::SearchStrategy::Staged => {
+                    self.run_staged(&engines, &request, deadline).await
+                }
             }
         };
+        let extra =
+            async {
+                match &routed {
+                    Some((routed_engines, routed_request)) => {
+                        futures::future::join_all(routed_engines.iter().map(|engine| {
+                            self.run_engine_catching(engine, routed_request, deadline)
+                        }))
+                        .await
+                    }
+                    None => Vec::new(),
+                }
+            };
+        let (mut outcomes, extra_outcomes) = futures::join!(main, extra);
+        // The query named these sources: their own results are what was asked for.
+        outcomes.extend(extra_outcomes.into_iter().map(|mut outcome| {
+            outcome.weight *= ROUTED_WEIGHT;
+            outcome
+        }));
 
         // Remember which engines answered before the outcomes are consumed;
         // the deep-page pass only asks those again.
@@ -1233,12 +1362,15 @@ mod orchestration_tests {
 
     /// An engine that never touches the network: it either fails while
     /// building the request or returns synthetic results.
+    type QueryPredicate = Box<dyn Fn(&Query) -> bool + Send + Sync>;
+
     struct FakeEngine {
         meta: EngineMeta,
         results: usize,
         build_error: bool,
         panic_on_build: bool,
         delay: Option<Duration>,
+        predicate: Option<QueryPredicate>,
         queries: std::sync::Mutex<Vec<Query>>,
     }
 
@@ -1248,6 +1380,16 @@ mod orchestration_tests {
             categories: &[&str],
             results: usize,
             build_error: bool,
+        ) -> Arc<Self> {
+            Self::build_with_predicate_arc(name, categories, results, build_error, None)
+        }
+
+        fn build_with_predicate_arc(
+            name: &str,
+            categories: &[&str],
+            results: usize,
+            build_error: bool,
+            predicate: Option<QueryPredicate>,
         ) -> Arc<Self> {
             let config = crate::settings::EngineConfig::new(name, "fake", name, categories);
             let mut meta = EngineMeta::from_config(
@@ -1265,6 +1407,7 @@ mod orchestration_tests {
                 build_error,
                 panic_on_build: false,
                 delay: None,
+                predicate,
                 queries: std::sync::Mutex::new(Vec::new()),
             })
         }
@@ -1276,6 +1419,16 @@ mod orchestration_tests {
             build_error: bool,
         ) -> EngineHandle {
             Self::build_arc(name, categories, results, build_error)
+        }
+
+        fn build_with_predicate(
+            name: &str,
+            categories: &[&str],
+            results: usize,
+            build_error: bool,
+            predicate: Option<QueryPredicate>,
+        ) -> EngineHandle {
+            Self::build_with_predicate_arc(name, categories, results, build_error, predicate)
         }
 
         fn slow(name: &str, categories: &[&str], results: usize, delay: Duration) -> EngineHandle {
@@ -1295,6 +1448,7 @@ mod orchestration_tests {
                 build_error: false,
                 panic_on_build: false,
                 delay: Some(delay),
+                predicate: None,
                 queries: std::sync::Mutex::new(Vec::new()),
             })
         }
@@ -1316,6 +1470,7 @@ mod orchestration_tests {
                 build_error: false,
                 panic_on_build: true,
                 delay: None,
+                predicate: None,
                 queries: std::sync::Mutex::new(Vec::new()),
             })
         }
@@ -1324,6 +1479,12 @@ mod orchestration_tests {
     impl Engine for FakeEngine {
         fn meta(&self) -> &EngineMeta {
             &self.meta
+        }
+        fn is_applicable(&self, query: &Query) -> bool {
+            self.predicate
+                .as_ref()
+                .map(|predicate| predicate(query))
+                .unwrap_or(true)
         }
         fn is_offline(&self) -> bool {
             self.delay.is_some()
@@ -1404,6 +1565,87 @@ mod orchestration_tests {
 
     fn query(text: &str, registry: &EngineRegistry) -> Query {
         Query::parse(text, registry, &[])
+    }
+
+    #[tokio::test]
+    async fn inapplicable_engines_are_skipped_without_failure() {
+        let searcher = searcher(vec![
+            FakeEngine::build_with_predicate(
+                "syntax engine",
+                &["general"],
+                1,
+                true,
+                Some(Box::new(|query| query.query_text().starts_with("run:"))),
+            ),
+            FakeEngine::build("web engine", &["general"], 0, true),
+        ]);
+        let request = SearchRequest::new(query("ordinary query", &searcher.registry));
+        let response = searcher.search(request).await;
+        assert!(!response.engines.contains(&"syntax engine".to_string()));
+        assert!(
+            response
+                .unresponsive_engines
+                .iter()
+                .all(|entry| entry.engine != "syntax engine")
+        );
+    }
+
+    #[test]
+    fn a_named_specialised_source_is_asked_without_its_name() {
+        let general = FakeEngine::build("web", &["general"], 1, false);
+        let arxiv = FakeEngine::build("arxiv", &["science"], 1, false);
+        let steam = FakeEngine::build("steam", &["games"], 1, false);
+        let searcher = searcher(vec![general.clone(), arxiv, steam]);
+        let selected = vec![general];
+
+        let request =
+            SearchRequest::new(query("attention is all you need arxiv", &searcher.registry));
+        let (routed, routed_request) = searcher.site_routes(&request, &selected).unwrap();
+        assert_eq!(routed.len(), 1);
+        assert_eq!(routed[0].name(), "arxiv");
+        assert_eq!(
+            routed_request.query.query_text(),
+            "attention is all you need"
+        );
+        assert_eq!(
+            request.query.query_text(),
+            "attention is all you need arxiv"
+        );
+
+        let crates = FakeEngine::build("crates.io", &["it", "packages"], 1, false);
+        let searcher_with_crates = searcher_for_routes(crates);
+        let request = SearchRequest::new(query(
+            "crates.io serde crate",
+            &searcher_with_crates.registry,
+        ));
+        let (_, routed_request) = searcher_with_crates.site_routes(&request, &[]).unwrap();
+        assert_eq!(routed_request.query.query_text(), "serde");
+
+        let request = SearchRequest::new(query("steam engine history", &searcher.registry));
+        assert!(searcher.site_routes(&request, &selected).is_none());
+        let request = SearchRequest::new(query("arxiv", &searcher.registry));
+        assert!(searcher.site_routes(&request, &selected).is_none());
+    }
+
+    fn searcher_for_routes(engine: EngineHandle) -> Searcher {
+        searcher(vec![engine])
+    }
+
+    #[tokio::test]
+    async fn routed_source_gets_routed_weight() {
+        let general = FakeEngine::slow("web", &["general"], 1, Duration::ZERO);
+        let arxiv = FakeEngine::slow("arxiv", &["science"], 1, Duration::ZERO);
+        let mut searcher = searcher(vec![general, arxiv]);
+        let settings = Arc::make_mut(&mut searcher.settings);
+        settings.search.relevance_weight = 0.0;
+        settings.search.authority_weight = 0.0;
+        settings.search.consensus_weight = 0.0;
+        settings.search.text_match_weight = 0.0;
+        let request = SearchRequest::new(query("arxiv needle", &searcher.registry));
+        let response = searcher.search(request).await;
+        assert_eq!(response.results[0].engine, "arxiv");
+        assert_eq!(response.results[0].score, ROUTED_WEIGHT);
+        assert_eq!(response.results[1].score, 1.0);
     }
 
     #[tokio::test]

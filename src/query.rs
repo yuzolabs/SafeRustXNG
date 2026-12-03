@@ -398,21 +398,65 @@ impl Query {
     /// UI locale when nothing was requested.
     pub fn engine_language(&self) -> String {
         if let Some(language) = self.languages.first() {
-            return language.clone();
+            if !matches!(language.as_str(), "auto" | "all") {
+                return language.clone();
+            }
+            return query_language(&self.query_text()).to_string();
         }
         if !self.locale.is_empty() {
             return self.locale.clone();
         }
         // Neither the UI nor the request chose a language: follow the query.
-        // Japanese engines answer Japanese queries far better than "all" does.
-        if self
-            .query_text()
-            .chars()
-            .any(|c| matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff))
-        {
-            "ja".to_string()
+        // Japanese and Korean engines answer queries in their own language
+        // far better than "all" does.
+        query_language(&self.query_text()).to_string()
+    }
+
+    /// With no language chosen ("auto"), a Japanese or Korean query searches in
+    /// its own language rather than falling back to the UI's default English
+    /// locale.
+    pub fn follow_query_script(&mut self, locale_requested: bool) {
+        if locale_requested {
+            return;
+        }
+        let ui_locale = std::mem::take(&mut self.locale);
+        let detected = self.engine_language();
+        self.locale = if matches!(detected.as_str(), "ja" | "ko") {
+            detected
         } else {
-            "en".to_string()
+            ui_locale
+        };
+    }
+
+    /// Apply the `language` request parameter, following upstream's
+    /// `parse_lang` (`searx/webadapter.py`): a `:lang` bang in the query
+    /// wins over the parameter, and a value that is neither a language
+    /// code nor `auto`/`all` is rejected.
+    pub fn apply_language_param(&mut self, value: &str) -> Result<(), String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || !self.languages.is_empty() {
+            return Ok(());
+        }
+        match language_code_value(trimmed) {
+            Some(language) => {
+                self.languages.push(language);
+                Ok(())
+            }
+            None => Err(format!("invalid language parameter: {trimmed:?}")),
+        }
+    }
+
+    /// Fall back to the user's saved language preference when neither a
+    /// `:lang` bang nor the `language` parameter chose one.
+    pub fn apply_language_preference(&mut self, value: &str) {
+        if !self.languages.is_empty() {
+            return;
+        }
+        if let Some(language) = language_code_value(value)
+            && language != "auto"
+            && language != "all"
+        {
+            self.languages.push(language);
         }
     }
 
@@ -430,6 +474,42 @@ impl Query {
             return bang_categories.into_iter().collect();
         }
         vec![categories::GENERAL.to_string()]
+    }
+}
+
+/// The language a query's script implies: Japanese kana/CJK, Korean hangul,
+/// or English for everything else. Used when neither the request nor the UI
+/// chose a language.
+pub(crate) fn query_language(query: &str) -> &'static str {
+    if query.chars().any(|c| {
+        matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff)
+    }) {
+        "ja"
+    } else if query.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x1100..=0x11ff | 0x3130..=0x318f | 0xa960..=0xa97f | 0xac00..=0xd7af | 0xd7b0..=0xd7ff
+        )
+    }) {
+        "ko"
+    } else {
+        "en"
+    }
+}
+
+/// A request language value normalised like a `:lang` code, or `None`
+/// when the value is not a language code (and not `auto` or `all`; upstream
+/// accepts `all` as "every language").
+fn language_code_value(value: &str) -> Option<String> {
+    let lowered = value.trim().to_lowercase().replace('_', "-");
+    if lowered == "auto" || lowered == "all" {
+        return Some(lowered);
+    }
+    let normalized = normalise_locale(&lowered);
+    if is_language_code(&normalized) {
+        Some(normalized)
+    } else {
+        None
     }
 }
 
@@ -466,6 +546,116 @@ mod tests {
 
     fn registry() -> EngineRegistry {
         EngineRegistry::from_settings(&Settings::defaults()).expect("default registry")
+    }
+
+    #[test]
+    fn a_japanese_query_searches_in_japanese_unless_a_locale_was_asked_for() {
+        let mut query = Query::parse("気象庁 天気予報", &registry(), &[]);
+        query.locale = "en".into();
+        query.follow_query_script(false);
+        assert_eq!(query.locale, "ja");
+
+        let mut query = Query::parse("한국어 검색", &registry(), &[]);
+        query.locale = "en".into();
+        query.follow_query_script(false);
+        assert_eq!(query.locale, "ko");
+        assert_eq!(query.engine_language(), "ko");
+
+        let mut query = Query::parse("weather forecast", &registry(), &[]);
+        query.locale = "en".into();
+        query.follow_query_script(false);
+        assert_eq!(query.locale, "en");
+
+        let mut query = Query::parse("気象庁", &registry(), &[]);
+        query.locale = "en-US".into();
+        query.follow_query_script(true);
+        assert_eq!(query.locale, "en-US");
+    }
+
+    #[test]
+    fn language_parameter_sets_the_engine_language() {
+        let mut query = Query::parse("rust async", &registry(), &[]);
+        query.apply_language_param("fr").expect("valid code");
+        assert_eq!(query.languages, vec!["fr".to_string()]);
+        assert_eq!(query.engine_language(), "fr");
+    }
+
+    #[test]
+    fn language_all_means_every_language() {
+        let mut query = Query::parse("rust", &EngineRegistry::default(), &[]);
+        assert!(query.apply_language_param("all").is_ok());
+        assert_eq!(query.languages, vec!["all".to_string()]);
+        // Where one language is needed, it follows the query like "auto".
+        assert_eq!(query.engine_language(), "en");
+        let mut japanese = Query::parse("富士山", &EngineRegistry::default(), &[]);
+        japanese.apply_language_param("ALL").unwrap();
+        assert_eq!(japanese.engine_language(), "ja");
+        let mut korean = Query::parse("서울 날씨", &EngineRegistry::default(), &[]);
+        korean.apply_language_param("all").unwrap();
+        assert_eq!(korean.engine_language(), "ko");
+        assert!(query.apply_language_param("nonsense").is_ok()); // already chosen
+        let mut fresh = Query::parse("rust", &EngineRegistry::default(), &[]);
+        assert!(fresh.apply_language_param("nonsense").is_err());
+    }
+
+    #[test]
+    fn language_parameter_is_normalised() {
+        let mut query = Query::parse("rust", &registry(), &[]);
+        query.apply_language_param("en-us").expect("valid code");
+        assert_eq!(query.languages, vec!["en-US".to_string()]);
+        let mut query = Query::parse("rust", &registry(), &[]);
+        query.apply_language_param(" auto ").expect("auto is valid");
+        assert_eq!(query.languages, vec!["auto".to_string()]);
+    }
+
+    #[test]
+    fn auto_language_keeps_query_detection_and_overrides_preferences() {
+        let mut query = Query::parse("日本語のエラー", &registry(), &[]);
+        query.locale = "en".into();
+        query.apply_language_param("auto").unwrap();
+        query.apply_language_preference("fr");
+        assert_eq!(query.engine_language(), "ja");
+        let mut query = Query::parse(":auto 日本語", &registry(), &[]);
+        query.locale = "en".into();
+        assert_eq!(query.engine_language(), "ja");
+    }
+
+    #[test]
+    fn language_bang_wins_over_the_parameter() {
+        let mut query = Query::parse(":ja 猫", &registry(), &[]);
+        query
+            .apply_language_param("fr")
+            .expect("bang wins, no error");
+        assert_eq!(query.languages, vec!["ja".to_string()]);
+    }
+
+    #[test]
+    fn invalid_language_parameter_is_rejected() {
+        let mut query = Query::parse("rust", &registry(), &[]);
+        assert!(query.apply_language_param("not-a-language").is_err());
+        assert!(query.apply_language_param("123").is_err());
+        assert!(query.apply_language_param("a").is_err());
+        assert!(query.languages.is_empty());
+        // An empty parameter counts as absent.
+        query.apply_language_param("").expect("empty is ignored");
+        assert!(query.languages.is_empty());
+    }
+
+    #[test]
+    fn language_preference_is_the_last_resort() {
+        let mut query = Query::parse("rust", &registry(), &[]);
+        query.apply_language_preference("ja");
+        assert_eq!(query.languages, vec!["ja".to_string()]);
+        // A bang already chose: the preference changes nothing.
+        let mut query = Query::parse(":fr chat", &registry(), &[]);
+        query.apply_language_preference("ja");
+        assert_eq!(query.languages, vec!["fr".to_string()]);
+        // `auto`, `all` and junk never enter the language list.
+        let mut query = Query::parse("rust", &registry(), &[]);
+        query.apply_language_preference("auto");
+        query.apply_language_preference("all");
+        query.apply_language_preference("not-a-language");
+        assert!(query.languages.is_empty());
     }
 
     #[test]

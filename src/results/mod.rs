@@ -10,9 +10,10 @@ use crate::engine::EngineItem;
 mod rank;
 
 use rank::{
-    authority, consensus, order_results, relevance, text_match, wikipedia_language_penalty,
+    authority, consensus, order_results, page_language_adjustment, relevance, text_match,
+    wikipedia_language_penalty,
 };
-pub use rank::{canonical_host_for_query, query_terms, relevance_score};
+pub use rank::{canonical_host_for_query, page_language, query_terms, relevance_score};
 
 /// Result priority, upstream `MainResult.PriorityType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -296,6 +297,7 @@ impl Default for DedupPolicy {
 pub struct ResultContainer {
     main: Vec<SearchResult>,
     index: HashMap<String, usize>,
+    source_ranks: Vec<Vec<SourceRank>>,
     dedup: DedupPolicy,
     pub infoboxes: Vec<Infobox>,
     pub suggestions: BTreeSet<String>,
@@ -308,6 +310,24 @@ pub struct ResultContainer {
     pub redirect_url: Option<String>,
     closed: bool,
     ordered: Vec<SearchResult>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceRank {
+    weight: f64,
+    position: u32,
+    deep_page: u32,
+}
+
+impl SourceRank {
+    fn score(self, priority: Priority) -> f64 {
+        let score = match priority {
+            Priority::Low => 0.0,
+            Priority::Medium => self.weight / f64::from(self.position),
+            Priority::High => self.weight,
+        };
+        score * 0.5f64.powf(f64::from(self.deep_page))
+    }
 }
 
 impl ResultContainer {
@@ -394,16 +414,45 @@ impl ResultContainer {
                     result.engine = engine_name.to_string();
                     result.engines = vec![engine_name.to_string()];
                     result.score = weight;
+                    let rank = SourceRank {
+                        weight,
+                        position,
+                        deep_page,
+                    };
                     let key = dedup_key_with(&result.url, self.dedup.url_variants);
                     match self.index.get(&key).copied() {
                         Some(existing) => {
                             let merged = &mut self.main[existing];
+                            let ranks = &mut self.source_ranks[existing];
+                            match merged
+                                .engines
+                                .iter()
+                                .position(|engine| engine == engine_name)
+                            {
+                                Some(source) => {
+                                    let previous = ranks[source];
+                                    let score = rank.score(merged.priority);
+                                    let previous_score = previous.score(merged.priority);
+                                    if score > previous_score
+                                        || (score == previous_score && position < previous.position)
+                                    {
+                                        ranks[source] = rank;
+                                        merged.positions[source] = position;
+                                    }
+                                }
+                                None => {
+                                    ranks.push(rank);
+                                    merged.positions.push(position);
+                                }
+                            }
+                            merged.deep_page =
+                                ranks.iter().map(|rank| rank.deep_page).min().unwrap_or(0);
                             merge_result(merged, &result);
-                            merged.positions.push(position);
                         }
                         None => {
                             self.index.insert(key, self.main.len());
                             self.main.push(result);
+                            self.source_ranks.push(vec![rank]);
                         }
                     }
                 }
@@ -453,10 +502,13 @@ impl ResultContainer {
         self.infoboxes
             .sort_by_key(|infobox| infobox.img_src.is_none());
 
-        for result in &mut self.main {
+        for (result, ranks) in self.main.iter_mut().zip(&self.source_ranks) {
             let mut weight = 1.0;
-            for engine in &result.engines {
-                weight *= weight_of(engine);
+            for (source, engine) in result.engines.iter().enumerate() {
+                weight *= ranks
+                    .get(source)
+                    .map(|rank| rank.weight)
+                    .unwrap_or_else(|| weight_of(engine));
             }
             weight *= result.positions.len() as f64;
             let mut score = 0.0;
@@ -498,10 +550,19 @@ impl ResultContainer {
                 let signal = authority(query_text, &result.url) - 0.5;
                 result.score += options.authority * signal;
             }
-            // A Wikipedia edition in the wrong language is noise for this query.
-            let wiki_penalty = wikipedia_language_penalty(query_text, &result.url);
-            if wiki_penalty != 0.0 {
-                result.score += options.relevance * wiki_penalty;
+            // A Wikipedia edition or a translated page in the wrong language
+            // is noise for this query; one in the query's language is wanted.
+            // The lift for the query's language scales with how well the page
+            // matches the query, so unrelated translated pages stay down.
+            let adjustment = page_language_adjustment(query_text, &result.url);
+            let adjustment = if adjustment > 0.0 {
+                adjustment * rel
+            } else {
+                adjustment
+            };
+            let language = wikipedia_language_penalty(query_text, &result.url) + adjustment;
+            if language != 0.0 {
+                result.score += options.relevance * language;
             }
         }
 

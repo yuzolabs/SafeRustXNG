@@ -416,17 +416,11 @@ const MIRRORS: &[&str] = &[
     "manpages.ubuntu.com",
 ];
 
-/// Does the query look Japanese (any CJK / kana)?
-fn query_is_japanese(query: &str) -> bool {
-    query.chars().any(|c| {
-        matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff)
-    })
-}
-
 /// Penalty for a Wikipedia edition that does not match the query language.
 ///
-/// A Czech or Gan Wikipedia article is almost never the answer to an English
-/// or Japanese query; those editions only add noise to the merged results.
+/// A Czech or Gan Wikipedia article is almost never the answer to an English,
+/// Japanese or Korean query; those editions only add noise to the merged
+/// results.
 pub(crate) fn wikipedia_language_penalty(query: &str, url: &str) -> f64 {
     let Some(host) = host_of(url) else { return 0.0 };
     let Some(subdomain) = host.strip_suffix(".wikipedia.org") else {
@@ -435,13 +429,83 @@ pub(crate) fn wikipedia_language_penalty(query: &str, url: &str) -> f64 {
     if subdomain.contains('.') {
         return 0.0; // e.g. zh-min-nan.wikipedia.org counts as its own lang
     }
-    let japanese = query_is_japanese(query);
-    let matches = if japanese {
-        matches!(subdomain, "ja")
-    } else {
-        matches!(subdomain, "en" | "simple")
+    let matches = match crate::query::query_language(query) {
+        "ja" => subdomain == "ja",
+        "ko" => subdomain == "ko",
+        _ => matches!(subdomain, "en" | "simple"),
     };
     if matches { 0.0 } else { -0.45 }
+}
+
+/// Language codes that documentation sites put in their URLs.
+const PAGE_LANGUAGES: &[&str] = &[
+    "ar", "cs", "de", "en", "es", "fa", "fr", "he", "hu", "id", "it", "ja", "ko", "nl", "pl", "pt",
+    "ru", "sv", "th", "tr", "uk", "vi", "zh",
+];
+
+/// The language a URL marks its page as being in, if any: a leading path
+/// segment (`/ja/`, `/ja-jp/`, `/zh_CN/`), a `translations/<lang>` segment, or
+/// a language subdomain (`ja.react.dev`). Wikipedia is handled on its own.
+pub fn page_language(url: &str) -> Option<&'static str> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host.ends_with(".wikipedia.org") {
+        return None;
+    }
+    let code = |segment: &str| -> Option<&'static str> {
+        let lower = segment.to_ascii_lowercase();
+        let (language, region) = match lower.split_once(['-', '_']) {
+            Some((language, region)) => (language.to_string(), Some(region.to_string())),
+            None => (lower, None),
+        };
+        // A region or script is short ("jp", "hans"); anything longer is a word.
+        if region
+            .as_ref()
+            .is_some_and(|region| !(2..=4).contains(&region.len()))
+        {
+            return None;
+        }
+        PAGE_LANGUAGES
+            .iter()
+            .find(|known| **known == language)
+            .copied()
+    };
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if let Some(found) = segments.first().and_then(|segment| code(segment)) {
+        return Some(found);
+    }
+    if let Some(index) = segments
+        .iter()
+        .position(|segment| *segment == "translations")
+        && let Some(found) = segments.get(index + 1).and_then(|segment| code(segment))
+    {
+        return Some(found);
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() >= 3 {
+        // "id." and "it." are more often services than languages.
+        if let Some(found) = code(labels[0]).filter(|code| !matches!(*code, "id" | "it")) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Score adjustment for a page whose URL names its language: a page in the
+/// query's language is lifted a little, one in a third language pushed down.
+/// English pages are neutral (the usual fallback for documentation).
+pub(crate) fn page_language_adjustment(query: &str, url: &str) -> f64 {
+    let Some(language) = page_language(url) else {
+        return 0.0;
+    };
+    let wanted = crate::query::query_language(query);
+    if language == wanted {
+        if wanted == "en" { 0.0 } else { 0.3 }
+    } else if language == "en" {
+        0.0
+    } else {
+        -0.45
+    }
 }
 
 /// Match a canonical host.
@@ -616,6 +680,36 @@ mod tests {
             ordered[4..]
                 .iter()
                 .all(|r| r.url.contains("img.example.com"))
+        );
+    }
+
+    #[test]
+    fn page_languages_are_read_from_urls() {
+        assert_eq!(
+            page_language("https://developer.mozilla.org/ja/docs/Web"),
+            Some("ja")
+        );
+        assert_eq!(
+            page_language("https://developer.mozilla.org/en-US/docs/Web"),
+            Some("en")
+        );
+        assert_eq!(
+            page_language("https://docs.kernel.org/translations/zh_CN/process/"),
+            Some("zh")
+        );
+        assert_eq!(page_language("https://ja.react.dev/learn"), Some("ja"));
+        assert_eq!(page_language("https://id.example.org/login"), None);
+        assert_eq!(
+            page_language("https://ja.wikipedia.org/wiki/東京"),
+            None,
+            "wikipedia is handled on its own"
+        );
+        assert!(page_language_adjustment("気象庁", "https://example.org/ja/a") > 0.0);
+        assert!(page_language_adjustment("서울 날씨", "https://example.org/ko/a") > 0.0);
+        assert!(page_language_adjustment("weather", "https://example.org/zh/a") < 0.0);
+        assert_eq!(
+            page_language_adjustment("weather", "https://example.org/en/a"),
+            0.0
         );
     }
 

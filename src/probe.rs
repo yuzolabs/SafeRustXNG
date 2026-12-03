@@ -266,6 +266,16 @@ async fn probe_once(
             ),
         };
     }
+    // Engines that only answer their own syntax (a translation pair, a
+    // currency conversion, ...) are not unhealthy when this query is not for
+    // them; the aggregator skips them the same way.
+    if !engine.is_applicable(query) {
+        return (
+            ProbeStatus::Empty,
+            0,
+            Some("not applicable to this query".into()),
+        );
+    }
     let request = match engine.build_request(query, 1) {
         Ok(request) => request,
         Err(error) => return outcome_from_error(&error.to_string()),
