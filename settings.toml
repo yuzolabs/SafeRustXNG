@@ -122,6 +122,8 @@ model = "gpt-4o-mini"
 max_queries = 5
 max_sources = 10
 timeout = 60
+deadline = 120
+max_concurrency = 2
 
 [plugins]
 enabled = []

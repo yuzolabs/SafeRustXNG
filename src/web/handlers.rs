@@ -434,12 +434,26 @@ fn results_page(
     })
 }
 
+/// Whole-request budget of `/autocompleter`.
+///
+/// Each backend is one outbound request, so the handler as a whole needs a
+/// bound that does not grow with the number of names in `backend=`.
+const AUTOCOMPLETE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// `GET /autocompleter`.
 pub async fn autocompleter(
     State(state): State<AppState>,
     Query(params): Query<AutocompleteParams>,
+    peer: ClientAddr,
     headers: HeaderMap,
 ) -> Response {
+    if let Some(response) = limiter_response(
+        &state,
+        "json",
+        state.limiter.check(peer.0, &headers, "json"),
+    ) {
+        return response;
+    }
     let query = params.q.clone().unwrap_or_default();
     if query.trim().is_empty() {
         return axum::Json(Vec::<String>::new()).into_response();
@@ -466,24 +480,38 @@ pub async fn autocompleter(
         .clone()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| preferences.locale.clone());
-    let mut suggestions = Vec::new();
+    // `backend=` is caller input: keep only names this build actually knows,
+    // once each, so a long list cannot turn one request into many outbound
+    // calls.
+    let mut candidates: Vec<&str> = Vec::new();
     for candidate in backend.split(',') {
         let candidate = candidate.trim();
-        if candidate.is_empty() {
+        if candidate.is_empty() || !crate::autocomplete::BACKENDS.contains(&candidate) {
             continue;
         }
-        suggestions = crate::autocomplete::suggest(
-            &state.searcher.network,
-            state.settings(),
-            candidate,
-            &query,
-            &locale,
-        )
-        .await;
-        if !suggestions.is_empty() {
-            break;
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
         }
     }
+    let lookup = async {
+        for candidate in candidates {
+            let suggestions = crate::autocomplete::suggest(
+                &state.searcher.network,
+                state.settings(),
+                candidate,
+                &query,
+                &locale,
+            )
+            .await;
+            if !suggestions.is_empty() {
+                return suggestions;
+            }
+        }
+        Vec::new()
+    };
+    let suggestions = tokio::time::timeout(AUTOCOMPLETE_DEADLINE, lookup)
+        .await
+        .unwrap_or_default();
     axum::Json(suggestions).into_response()
 }
 
@@ -935,10 +963,34 @@ pub async fn research(
         .max_sources
         .unwrap_or(settings.research.max_sources)
         .clamp(1, 50);
-    let report = state
-        .searcher
-        .research(&question, max_queries, max_sources)
-        .await;
+    let Ok(_slot) = state.research_slots.clone().try_acquire_owned() else {
+        return format_error(
+            &state,
+            "json",
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent research requests; retry later",
+        );
+    };
+    let deadline = std::time::Duration::from_secs(settings.research.deadline.max(1));
+    let report = match tokio::time::timeout(
+        deadline,
+        state.searcher.research(&question, max_queries, max_sources),
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(_) => {
+            return format_error(
+                &state,
+                "json",
+                StatusCode::GATEWAY_TIMEOUT,
+                &format!(
+                    "research did not finish within {}s; reduce max_queries or max_sources",
+                    deadline.as_secs()
+                ),
+            );
+        }
+    };
     axum::Json(report).into_response()
 }
 

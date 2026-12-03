@@ -87,6 +87,10 @@ pub struct ResearchSettings {
     pub max_sources: usize,
     /// LLM request timeout in seconds.
     pub timeout: u64,
+    /// Whole-request deadline of `/research`, in seconds.
+    pub deadline: u64,
+    /// How many `/research` requests may run at the same time.
+    pub max_concurrency: usize,
 }
 
 impl Default for ResearchSettings {
@@ -99,6 +103,8 @@ impl Default for ResearchSettings {
             max_queries: 5,
             max_sources: 10,
             timeout: 60,
+            deadline: 120,
+            max_concurrency: 2,
         }
     }
 }
