@@ -2,6 +2,10 @@
 # Everything here can be overridden by a user file passed with `--config` or
 # `SEARXNG_SETTINGS_PATH`. See README.md and docs/PORTING.md.
 
+# 上部タブに出すカテゴリ。スカラー文字列（"general"）でも配列でもよい。
+# テーブル見出し（[general] など）より前のトップレベルに置くこと。
+categories_as_tabs = ["general", "images", "videos", "news", "map", "music", "it", "science", "files", "social media"]
+
 [general]
 debug = false
 instance_name = "SafeRustXNG"
@@ -183,8 +187,6 @@ max_concurrency = 2
 enabled = []
 disabled = []
 
-categories_as_tabs = ["general", "images", "videos", "news", "map", "music", "it", "science", "files", "social media"]
-
 # ---------------------------------------------------------------------------
 # Engines
 # ---------------------------------------------------------------------------
@@ -347,7 +349,7 @@ search_type = "text"
 name = "crowdview"
 engine = "json_engine"
 shortcut = "cv"
-categories = ["g", "e", "n", "e", "r", "a", "l"]
+categories = ["general"]
 paging = false
 search_url = "https://crowdview-next-js.onrender.com/api/search-v3?query={query}"
 results_query = "results"
@@ -360,7 +362,7 @@ title_html_to_text = true
 name = "encyclosearch"
 engine = "json_engine"
 shortcut = "es"
-categories = ["g", "e", "n", "e", "r", "a", "l"]
+categories = ["general"]
 paging = true
 search_url = "https://encyclosearch.org/encyclosphere/search?q={query}&page={pageno}&resultsPerPage=15"
 results_query = "Results"
@@ -403,7 +405,7 @@ url_prefix = "https://developer.mozilla.org"
 name = "mankier"
 engine = "json_engine"
 shortcut = "man"
-categories = ["i", "t"]
+categories = ["it"]
 search_url = "https://www.mankier.com/api/v2/mans/?q={query}"
 results_query = "results"
 url_query = "url"
@@ -413,7 +415,7 @@ content_query = "description"
 name = "openairedatasets"
 engine = "json_engine"
 shortcut = "oad"
-categories = ["s", "c", "i", "e", "n", "c", "e"]
+categories = ["science"]
 paging = true
 timeout = 5.0
 search_url = "https://api.openaire.eu/search/datasets?format=json&page={pageno}&size=10&title={query}"
@@ -426,7 +428,7 @@ content_html_to_text = true
 name = "openairepublications"
 engine = "json_engine"
 shortcut = "oap"
-categories = ["s", "c", "i", "e", "n", "c", "e"]
+categories = ["science"]
 paging = true
 timeout = 5.0
 search_url = "https://api.openaire.eu/search/publications?format=json&page={pageno}&size=10&title={query}"
