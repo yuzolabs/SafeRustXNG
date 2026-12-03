@@ -37,6 +37,7 @@ SearXNG のパラメータと衝突しない名前で、LLM のツール呼び�
 | `include_domains=a.com,b.com` | URL のホストが指定ドメイン（サブドメイン含む）の結果だけを残す | 絞り込み |
 | `exclude_domains=a.com` | 指定ドメインの結果を落とす | 絞り込み |
 | `strategy=staged` | エンジンを少数の段に分けて開始し、`search.staged_min_results` 件で打ち切る（既定は並列） | 応答時間は短縮、返る件数は減る |
+| `strict_engines=1` | `engines=` や `!engine` で未登録エンジン名が指定された場合、既定エンジンへのフォールバックを行わず HTTP 400（`unknown engines: ...`）を返す | 誤記や無効化エンジンの明示エラー化 |
 
 検索結果ページの HTML 本文取得（旧 `include_raw_content` パラメータおよび `SearchResult.raw_content` フィールド、`search.raw_content_limit` / `search.raw_content_chars` 設定）は削除されました。旧クエリパラメータが指定された場合も無視され、結果 URL への通信は行いません。
 
