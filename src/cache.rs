@@ -478,10 +478,40 @@ fn decode_response(payload: &str) -> Option<CachedResponse> {
     })
 }
 
+/// Upper bound on one RESP bulk argument this process reads.
+pub(crate) const MAX_BULK_LENGTH: usize = 64 * 1024 * 1024;
+
+/// Upper bound on RESP array nesting depth.
+pub(crate) const MAX_REPLY_DEPTH: usize = 8;
+
+/// Upper bound on one RESP header line.
+pub(crate) const MAX_LINE_LENGTH: usize = 16 * 1024;
+
+/// Total wire bytes one reply may occupy across all nested bulks and arrays.
+pub(crate) const MAX_REPLY_TOTAL: usize = MAX_BULK_LENGTH;
+
+/// Parse one untrusted RESP length or count header and check against `limit`.
+pub(crate) fn bounded_resp_length(header: &str, limit: usize) -> Result<usize, String> {
+    let value: i64 = header
+        .parse()
+        .map_err(|_| format!("resp: {header:?} is not a length"))?;
+    if value < 0 {
+        return Err(format!("resp: negative length {value}"));
+    }
+    let length = usize::try_from(value).map_err(|_| format!("resp: length {value} overflows"))?;
+    if length > limit {
+        return Err(format!(
+            "resp: length {length} exceeds the {limit} byte limit"
+        ));
+    }
+    Ok(length)
+}
+
 /// A tiny RESP client over a Tokio stream.
 struct ValkeyConnection {
     reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
+    reply_budget: usize,
 }
 
 impl ValkeyConnection {
@@ -505,6 +535,7 @@ impl ValkeyConnection {
         let mut connection = Self {
             reader: tokio::io::BufReader::new(reader),
             writer,
+            reply_budget: MAX_REPLY_TOTAL,
         };
         if database != 0 {
             let database = database.to_string();
@@ -528,57 +559,90 @@ impl ValkeyConnection {
             .flush()
             .await
             .map_err(|error| error.to_string())?;
-        self.read_reply().await
+        self.reply_budget = MAX_REPLY_TOTAL;
+        self.read_reply(0).await
+    }
+
+    fn charge_reply(&mut self, cost: usize) -> Result<(), String> {
+        self.reply_budget = self
+            .reply_budget
+            .checked_sub(cost)
+            .ok_or_else(|| format!("cache: reply larger than {MAX_REPLY_TOTAL} bytes"))?;
+        Ok(())
     }
 
     fn read_reply(
         &mut self,
+        depth: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ValkeyReply, String>> + Send + '_>>
     {
-        Box::pin(self.read_reply_inner())
+        Box::pin(self.read_reply_inner(depth))
     }
 
-    async fn read_reply_inner(&mut self) -> Result<ValkeyReply, String> {
+    async fn read_reply_inner(&mut self, depth: usize) -> Result<ValkeyReply, String> {
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+        if depth > MAX_REPLY_DEPTH {
+            return Err(format!("resp: reply nested deeper than {MAX_REPLY_DEPTH}"));
+        }
         let mut line = String::new();
-        self.reader
+        (&mut self.reader)
+            .take(MAX_LINE_LENGTH as u64)
             .read_line(&mut line)
             .await
             .map_err(|error| error.to_string())?;
         if line.is_empty() {
             return Err("cache: connection closed".into());
         }
-        let marker = line.chars().next().unwrap_or(' ');
-        let rest = line[1..].trim_end().to_string();
+        if !line.ends_with('\n') {
+            return Err(format!("cache: header line longer than {MAX_LINE_LENGTH}"));
+        }
+        self.charge_reply(line.len())?;
+        let mut chars = line.chars();
+        let marker = chars.next().unwrap_or(' ');
+        let rest = chars.as_str().trim_end().to_string();
         Ok(match marker {
             '+' => ValkeyReply::Simple(rest),
             '-' => return Err(format!("cache: {rest}")),
             ':' => ValkeyReply::Integer(rest.parse().unwrap_or(0)),
             '$' => {
-                let length: i64 = rest.parse().unwrap_or(-1);
-                if length < 0 {
-                    ValkeyReply::Nil
-                } else {
-                    let mut buffer = vec![0u8; length as usize + 2];
-                    self.reader
-                        .read_exact(&mut buffer)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    buffer.truncate(length as usize);
-                    ValkeyReply::Bulk(Some(String::from_utf8_lossy(&buffer).to_string()))
-                }
+                let Some(length) = resp_bulk_length(&rest)? else {
+                    return Ok(ValkeyReply::Nil);
+                };
+                self.charge_reply(length)?;
+                let mut buffer = vec![0u8; length + 2];
+                self.reader
+                    .read_exact(&mut buffer)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                buffer.truncate(length);
+                ValkeyReply::Bulk(Some(String::from_utf8_lossy(&buffer).to_string()))
             }
             '*' => {
-                let count: i64 = rest.parse().unwrap_or(0);
+                let count = resp_element_count(&rest)?;
+                self.charge_reply(count)?;
                 let mut items = Vec::new();
-                for _ in 0..count.max(0) {
-                    items.push(self.read_reply().await?);
+                for _ in 0..count {
+                    items.push(self.read_reply(depth + 1).await?);
                 }
                 ValkeyReply::Array(items)
             }
             _ => ValkeyReply::Nil,
         })
     }
+}
+
+fn resp_bulk_length(header: &str) -> Result<Option<usize>, String> {
+    if header.starts_with('-') {
+        return Ok(None);
+    }
+    bounded_resp_length(header, MAX_BULK_LENGTH).map(Some)
+}
+
+fn resp_element_count(header: &str) -> Result<usize, String> {
+    if header.starts_with('-') {
+        return Ok(0);
+    }
+    bounded_resp_length(header, MAX_BULK_LENGTH / 3)
 }
 
 enum ValkeyReply {
@@ -803,5 +867,71 @@ mod valkey_tests {
         let cache = Cache::valkey(&url, Duration::from_secs(60));
         cache.clear().await;
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_bulk_reply_fails_without_allocating() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["GET", "saferustxng:cache:key"]
+            );
+            stream
+                .get_mut()
+                .write_all(b"$999999999999\r\n")
+                .await
+                .unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        assert!(cache.get("key").await.is_none());
+        server.await.unwrap();
+        assert_eq!(cache.stats().error, 1);
+    }
+
+    #[tokio::test]
+    async fn a_multibyte_reply_marker_does_not_panic() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["GET", "saferustxng:cache:key"]
+            );
+            stream
+                .get_mut()
+                .write_all("\u{05e0}\n".as_bytes())
+                .await
+                .unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        assert!(cache.get("key").await.is_none());
+        server.await.unwrap();
+        assert_eq!(cache.stats().miss, 1);
+    }
+
+    #[tokio::test]
+    async fn a_deeply_nested_reply_fails_the_read() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["GET", "saferustxng:cache:key"]
+            );
+            let nested = "*1\r\n".repeat(MAX_REPLY_DEPTH + 2);
+            stream.get_mut().write_all(nested.as_bytes()).await.unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        assert!(cache.get("key").await.is_none());
+        server.await.unwrap();
+        assert_eq!(cache.stats().error, 1);
     }
 }

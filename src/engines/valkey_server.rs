@@ -9,6 +9,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::cache::{MAX_REPLY_DEPTH, bounded_resp_length};
 use crate::engine::{
     Engine, EngineDefaults, EngineError, EngineItem, EngineMeta, EngineRequest, EngineResponse,
 };
@@ -334,41 +335,92 @@ impl Connection {
     }
 
     fn read_reply(&mut self) -> Result<Reply, EngineError> {
+        let mut budget = crate::cache::MAX_REPLY_TOTAL;
+        self.read_reply_bounded(0, &mut budget)
+    }
+
+    fn charge_reply(budget: &mut usize, cost: usize) -> Result<(), EngineError> {
+        *budget = budget.checked_sub(cost).ok_or_else(|| {
+            EngineError::Message(format!(
+                "valkey: reply larger than {} bytes",
+                crate::cache::MAX_REPLY_TOTAL
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn read_reply_bounded(
+        &mut self,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Reply, EngineError> {
+        if depth > MAX_REPLY_DEPTH {
+            return Err(EngineError::Message(format!(
+                "valkey: reply nested deeper than {MAX_REPLY_DEPTH}"
+            )));
+        }
         let mut line = String::new();
-        self.reader.read_line(&mut line).map_err(Self::io_error)?;
+        std::io::Read::take(&mut self.reader, crate::cache::MAX_LINE_LENGTH as u64)
+            .read_line(&mut line)
+            .map_err(Self::io_error)?;
         if line.is_empty() {
             return Err(EngineError::Message("valkey: connection closed".into()));
         }
-        let marker = line.chars().next().unwrap_or(' ');
-        let rest = line[1..].trim_end().to_string();
+        if !line.ends_with('\n') {
+            return Err(EngineError::Message(format!(
+                "valkey: header line longer than {}",
+                crate::cache::MAX_LINE_LENGTH
+            )));
+        }
+        Self::charge_reply(budget, line.len())?;
+        let mut chars = line.chars();
+        let marker = chars.next().unwrap_or(' ');
+        let rest = chars.as_str().trim_end().to_string();
         Ok(match marker {
             '+' => Reply::Simple(rest),
             '-' => return Err(EngineError::Message(format!("valkey: {rest}"))),
             ':' => Reply::Integer(rest.parse().unwrap_or(0)),
-            '$' => {
-                let length: i64 = rest.parse().unwrap_or(-1);
-                if length < 0 {
-                    Reply::Nil
-                } else {
-                    let mut buffer = vec![0u8; length as usize + 2];
+            '$' => match resp_bulk_length(&rest)? {
+                None => Reply::Nil,
+                Some(length) => {
+                    Self::charge_reply(budget, length)?;
+                    let mut buffer = vec![0u8; length + 2];
                     self.reader
                         .read_exact(&mut buffer)
                         .map_err(Self::io_error)?;
-                    buffer.truncate(length as usize);
+                    buffer.truncate(length);
                     Reply::Bulk(Some(String::from_utf8_lossy(&buffer).to_string()))
                 }
-            }
+            },
             '*' => {
-                let count: i64 = rest.parse().unwrap_or(0);
+                let count = resp_element_count(&rest)?;
+                Self::charge_reply(budget, count)?;
                 let mut items = Vec::new();
-                for _ in 0..count.max(0) {
-                    items.push(self.read_reply()?);
+                for _ in 0..count {
+                    items.push(self.read_reply_bounded(depth + 1, budget)?);
                 }
                 Reply::Array(items)
             }
             _ => Reply::Nil,
         })
     }
+}
+
+fn resp_bulk_length(header: &str) -> Result<Option<usize>, EngineError> {
+    if header.starts_with('-') {
+        return Ok(None);
+    }
+    bounded_resp_length(header, crate::cache::MAX_BULK_LENGTH)
+        .map(Some)
+        .map_err(|error| EngineError::Message(format!("valkey: {error}")))
+}
+
+fn resp_element_count(header: &str) -> Result<usize, EngineError> {
+    if header.starts_with('-') {
+        return Ok(0);
+    }
+    bounded_resp_length(header, crate::cache::MAX_BULK_LENGTH / 3)
+        .map_err(|error| EngineError::Message(format!("valkey: {error}")))
 }
 
 #[cfg(test)]
@@ -466,6 +518,44 @@ mod tests {
 
     fn parsed(query: &str) -> Query {
         Query::parse(query, &crate::engine::EngineRegistry::default(), &[])
+    }
+
+    #[test]
+    fn a_multibyte_reply_marker_does_not_panic() {
+        let (port, _requests) = stub(vec!["\u{05e0}\n"]);
+        let engine = engine_at(port, "", true);
+        let items = engine.search_offline(&parsed("user1"), 1).expect("search");
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_bulk_length_fails_without_allocating() {
+        let (port, _requests) = stub(vec!["$999999999999\r\n"]);
+        let engine = engine_at(port, "", true);
+        let error = engine
+            .search_offline(&parsed("user1"), 1)
+            .expect_err("oversized bulk length must fail");
+        assert!(
+            error.to_string().contains("exceeds the"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_deeply_nested_reply_fails_the_search() {
+        let mut nested = String::new();
+        for _ in 0..MAX_REPLY_DEPTH + 2 {
+            nested.push_str("*1\r\n");
+        }
+        let (port, _requests) = stub(vec![Box::leak(nested.into_boxed_str())]);
+        let engine = engine_at(port, "", true);
+        let error = engine
+            .search_offline(&parsed("user1"), 1)
+            .expect_err("nesting must be bounded");
+        assert!(
+            error.to_string().contains("nested deeper"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
