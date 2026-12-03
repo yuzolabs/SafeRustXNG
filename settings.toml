@@ -88,6 +88,7 @@ pool_connections = 100
 pool_maxsize = 20
 enable_http2 = true
 verify = true
+# ca_bundle = "/etc/ssl/certs/custom-ca.pem"
 retries = 1
 max_redirects = 20
 keepalive_expiry = 5.0

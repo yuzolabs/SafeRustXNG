@@ -198,6 +198,17 @@ fn public_media_client_with_resolver(
     }
     let proxy_blocked =
         !outgoing.proxies.is_empty() || outgoing.using_tor_proxy || environment_proxy_configured();
+    if let Some(path) = &outgoing.ca_bundle {
+        let pem = std::fs::read(path).map_err(|error| format!("cannot read CA bundle: {error}"))?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|error| format!("invalid CA bundle: {error}"))?;
+        if certificates.is_empty() {
+            return Err("CA bundle contains no certificates".into());
+        }
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
     for (host, address) in overrides {
         builder = builder.resolve(host, *address);
     }

@@ -268,6 +268,21 @@ fn build_client(
         .pool_max_idle_per_host(outgoing.pool_maxsize)
         .danger_accept_invalid_certs(!outgoing.verify)
         .user_agent(default_user_agent());
+    if let Some(path) = &outgoing.ca_bundle {
+        let pem = std::fs::read(path).map_err(|error| {
+            NetworkError::Build(format!("cannot read CA bundle {path}: {error}"))
+        })?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|error| NetworkError::Build(format!("invalid CA bundle: {error}")))?;
+        if certificates.is_empty() {
+            return Err(NetworkError::Build(
+                "CA bundle contains no certificates".into(),
+            ));
+        }
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
     if let Some(resolver) = resolver {
         builder = builder.dns_resolver(Arc::new(SharedResolver(resolver)));
     }
@@ -297,6 +312,15 @@ fn build_client(
     builder
         .build()
         .map_err(|error| NetworkError::Build(error.to_string()))
+}
+
+/// A non-redirecting client for configured API endpoints (e.g. LLM/embeddings)
+/// honouring outgoing proxy, TLS and CA settings.
+#[allow(dead_code)]
+pub(crate) fn api_client(
+    outgoing: &crate::settings::Outgoing,
+) -> Result<reqwest::Client, NetworkError> {
+    build_client(outgoing, None, reqwest::redirect::Policy::none(), None)
 }
 impl Network {
     #[cfg(test)]
@@ -1348,6 +1372,18 @@ mod tests {
             )
         );
         assert!(identified_user_agent("ops@example.test").ends_with("; ops@example.test)"));
+    }
+
+    #[test]
+    fn invalid_ca_bundle_fails_instead_of_disabling_verification() {
+        let mut outgoing = crate::settings::Outgoing::default();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"not a certificate").unwrap();
+        outgoing.ca_bundle = Some(file.path().to_string_lossy().into_owned());
+        assert!(build_client(&outgoing, None, reqwest::redirect::Policy::none(), None).is_err());
+        outgoing.ca_bundle = Some("/nonexistent/saferustxng-ca.pem".into());
+        assert!(build_client(&outgoing, None, reqwest::redirect::Policy::none(), None).is_err());
+        assert!(outgoing.verify);
     }
 
     #[tokio::test]

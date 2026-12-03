@@ -462,6 +462,8 @@ pub struct Outgoing {
     pub pool_maxsize: usize,
     pub enable_http2: bool,
     pub verify: bool,
+    /// Additional trusted CA certificates in a PEM bundle.
+    pub ca_bundle: Option<String>,
     pub retries: u32,
     pub max_redirects: usize,
     pub keepalive_expiry: f64,
@@ -488,6 +490,7 @@ impl Default for Outgoing {
             pool_maxsize: 20,
             enable_http2: true,
             verify: true,
+            ca_bundle: None,
             retries: 1,
             max_redirects: 20,
             keepalive_expiry: 5.0,
