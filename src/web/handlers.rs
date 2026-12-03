@@ -1010,6 +1010,24 @@ pub async fn healthz() -> Response {
     (StatusCode::OK, "OK").into_response()
 }
 
+/// `GET /readyz` — can this instance return search results at all?
+///
+/// Shares the readiness evaluation with `--check-config` and inspects only
+/// local facts (configured engines or an open local index).
+pub async fn readyz(State(state): State<AppState>) -> Response {
+    let readiness = crate::diagnostics::Readiness::evaluate(
+        state.settings(),
+        state.searcher.registry.len(),
+        Some(state.searcher.local_index.is_some()),
+    );
+    let status = if readiness.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, axum::Json(readiness)).into_response()
+}
+
 /// `GET /about`.
 pub async fn about(State(state): State<AppState>) -> Response {
     let settings = state.settings();

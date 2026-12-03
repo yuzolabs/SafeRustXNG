@@ -732,3 +732,29 @@ async fn media_proxies_do_not_spend_the_api_window() {
         "media requests are not API traffic: {body}"
     );
 }
+
+#[tokio::test]
+async fn readyz_reports_readiness_and_corrupt_local_index() {
+    let base_url = start_fake_engine().await;
+    let app_ready = app(settings_for(&base_url));
+    let (status, body, _) = get_uri(&app_ready, "/readyz").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ready"], true);
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("meta.json"), "not json").expect("write a corrupt index");
+    let mut settings = settings_for("http://127.0.0.1:1");
+    settings.engines = Vec::new();
+    settings.search.local_index_path = dir.path().to_string_lossy().into_owned();
+    let app_not_ready = app(settings);
+
+    let (status, body, _) = get_uri(&app_not_ready, "/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ready"], false, "{body}");
+    assert_eq!(
+        json["local_index"], false,
+        "a directory that cannot be opened is not an index: {body}"
+    );
+}

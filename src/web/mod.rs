@@ -94,6 +94,7 @@ pub fn router(state: AppState) -> Router {
         .route("/favicon_proxy", get(favicons::handler))
         .route("/research", get(handlers::research))
         .route("/healthz", get(handlers::healthz))
+        .route("/readyz", get(handlers::readyz))
         .route("/about", get(handlers::about))
         .route("/opensearch.xml", get(handlers::opensearch))
         .route("/robots.txt", get(handlers::robots))

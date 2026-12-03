@@ -18,6 +18,7 @@ const ALLOWED_ROUTES: &[&str] = &[
     "/metrics",
     "/opensearch.xml",
     "/preferences",
+    "/readyz",
     "/research",
     "/robots.txt",
     "/search",
