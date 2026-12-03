@@ -84,17 +84,40 @@ impl Resolve for SystemResolver {
     }
 }
 
-/// Reject the entire DNS answer if any address is private, and connect using
-/// those exact checked addresses rather than resolving the hostname again.
+/// Resolve once, keep only the global addresses from the answer, and pass
+/// those exact checked addresses to the connector (no second lookup).
+///
+/// Split-horizon DNS and carrier-grade NAT commonly mix a public address with
+/// a private or shared one for the same name. Non-global entries are dropped
+/// instead of rejecting the whole answer; an answer with no global address at
+/// all is still refused.
 struct PublicResolver(Arc<dyn Resolve>);
 
 impl Resolve for PublicResolver {
     fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
         let answer = self.0.resolve(name);
         Box::pin(async move {
             let addresses: Vec<SocketAddr> = answer.await?.collect();
-            if addresses.is_empty() || addresses.iter().any(|address| !is_global(address.ip())) {
-                return Err("DNS answer contains no addresses or a non-public address".into());
+            let total = addresses.len();
+            let addresses: Vec<SocketAddr> = addresses
+                .into_iter()
+                .filter(|address| is_global(address.ip()))
+                .collect();
+            let dropped = total - addresses.len();
+            if dropped > 0 {
+                tracing::warn!(
+                    host = %host,
+                    dropped,
+                    kept = addresses.len(),
+                    "ignoring non-public DNS answers"
+                );
+            }
+            if addresses.is_empty() {
+                return Err(format!(
+                    "DNS answer for {host} contains no public address ({total} address(es))"
+                )
+                .into());
             }
             Ok(Box::new(addresses.into_iter()) as Addrs)
         })
@@ -229,39 +252,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dns_answers_are_checked_as_a_whole_and_never_resolved_twice() {
+    async fn dns_answers_with_private_addresses_keep_only_the_global_ones() {
         let public: SocketAddr = "8.8.8.8:80".parse().unwrap();
-        for unsafe_answer in [
-            vec![],
+        let public_v6: SocketAddr = "[2001:4860:4860::8888]:443".parse().unwrap();
+        let private: SocketAddr = "100.64.0.1:80".parse().unwrap();
+        let inner = Arc::new(Answers(Mutex::new(VecDeque::from([vec![
+            private,
+            public,
+            "[fd00::1]:80".parse().unwrap(),
+            "[::ffff:127.0.0.1]:80".parse().unwrap(),
+            public_v6,
+        ]]))));
+        let resolver = PublicResolver(inner.clone());
+        let checked: Vec<_> = resolver
+            .resolve("example.test".parse().unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(checked, [public, public_v6]);
+        assert!(
+            inner.0.lock().unwrap().is_empty(),
+            "one lookup per connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_answers_without_a_global_address_are_refused() {
+        for answer in [
+            Vec::<SocketAddr>::new(),
+            vec!["100.64.0.1:80".parse().unwrap()],
             vec!["127.0.0.1:80".parse().unwrap()],
-            vec![public, "127.0.0.1:80".parse().unwrap()],
-            vec!["[fd00::1]:80".parse().unwrap(), public],
+            vec!["[fd00::1]:80".parse().unwrap()],
             vec!["[::ffff:127.0.0.1]:80".parse().unwrap()],
             vec!["[64:ff9b::a9fe:a9fe]:80".parse().unwrap()],
         ] {
-            let inner = Arc::new(Answers(Mutex::new(VecDeque::from([
-                vec![public],
-                unsafe_answer,
-            ]))));
-            let resolver = PublicResolver(inner.clone());
-            let checked: Vec<_> = resolver
+            let resolver = PublicResolver(Arc::new(Answers(Mutex::new(VecDeque::from([answer])))));
+            let error = resolver
                 .resolve("example.test".parse().unwrap())
                 .await
-                .unwrap()
-                .collect();
-            assert_eq!(checked, [public]);
-            assert_eq!(
-                inner.0.lock().unwrap().len(),
-                1,
-                "one lookup per connection"
-            );
-            assert!(
-                resolver
-                    .resolve("example.test".parse().unwrap())
-                    .await
-                    .is_err()
-            );
-            assert!(inner.0.lock().unwrap().is_empty());
+                .err()
+                .expect("an answer without a public address must fail");
+            assert!(error.to_string().contains("no public address"), "{error}");
         }
     }
 
@@ -360,7 +391,7 @@ mod tests {
             .await
             .err()
             .expect("localhost must not resolve");
-        assert!(error.to_string().contains("non-public address"), "{error}");
+        assert!(error.to_string().contains("no public address"), "{error}");
     }
 
     #[test]
