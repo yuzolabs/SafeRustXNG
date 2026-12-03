@@ -128,12 +128,25 @@ pub struct Network {
     suffix: String,
     retries: u32,
     counter: AtomicUsize,
+    /// Fixed identified User-Agent when `outgoing.identified_ua` is enabled.
+    identified: Option<String>,
+    /// Default minimum pause between two requests to the same host.
+    host_spacing: Duration,
+    /// Per-host spacing overrides (lowercased domain, duration).
+    host_spacing_overrides: Vec<(String, Duration)>,
+    /// Earliest allowed start of the next request per host.
+    host_slots: std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+    /// Concurrent media reads (`fetch_image`).
+    media_slots: Arc<tokio::sync::Semaphore>,
     /// Resolver shared by engine clients: configured engine hosts are exempt
     /// from the global-address rule; every other name is checked once.
     resolver: Arc<dyn Resolve>,
     /// Hosts of the enabled engine endpoints (`base_url` and `search_url`).
     engine_hosts: Arc<std::collections::BTreeSet<String>>,
 }
+
+/// Concurrent media reads allowed in one process.
+const MAX_CONCURRENT_MEDIA: usize = 4;
 
 /// Decoded body bytes accepted from one engine response (8 MiB).
 pub const ENGINE_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -264,9 +277,19 @@ fn build_client(
     if let Some(proxy) = extra_proxy {
         builder = builder.proxy(proxy);
     } else {
-        for (scheme, proxy) in &outgoing.proxies {
-            let proxy = reqwest::Proxy::all(proxy)
-                .map_err(|error| NetworkError::Build(error.to_string()))?;
+        for (scheme, address) in &outgoing.proxies {
+            let scheme = scheme.trim().to_ascii_lowercase();
+            let proxy = match scheme.as_str() {
+                "all" => reqwest::Proxy::all(address),
+                "http" => reqwest::Proxy::http(address),
+                "https" => reqwest::Proxy::https(address),
+                other => {
+                    return Err(NetworkError::Build(format!(
+                        "unsupported proxy key {other:?}: use all, http or https"
+                    )));
+                }
+            };
+            let proxy = proxy.map_err(|error| NetworkError::Build(error.to_string()))?;
             tracing::debug!(scheme, "configured proxy");
             builder = builder.proxy(proxy);
         }
@@ -306,9 +329,71 @@ impl Network {
             suffix: outgoing.useragent_suffix.clone(),
             retries: outgoing.retries,
             counter: AtomicUsize::new(0),
+            identified: outgoing
+                .identified_ua
+                .then(|| identified_user_agent(&outgoing.contact)),
+            host_spacing: Duration::from_millis(outgoing.host_spacing_ms),
+            host_spacing_overrides: outgoing
+                .host_spacing_overrides
+                .iter()
+                .map(|(domain, millis)| {
+                    (
+                        domain.trim().trim_start_matches('.').to_lowercase(),
+                        Duration::from_millis(*millis),
+                    )
+                })
+                .collect(),
+            host_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
+            media_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MEDIA)),
             resolver,
             engine_hosts,
         })
+    }
+
+    /// The pause between two requests to `host`: the most specific override
+    /// (exact host or a parent domain), else the general spacing.
+    fn spacing_for(&self, host: &str) -> Duration {
+        self.host_spacing_overrides
+            .iter()
+            .filter(|(domain, _)| {
+                host == domain
+                    || host
+                        .strip_suffix(domain.as_str())
+                        .is_some_and(|rest| rest.ends_with('.'))
+            })
+            .max_by_key(|(domain, _)| domain.len())
+            .map_or(self.host_spacing, |(_, spacing)| *spacing)
+    }
+
+    /// Reserve this host's next request slot and wait for it within `budget`.
+    async fn wait_for_host_slot(&self, url: &str, budget: Duration) -> Result<(), NetworkError> {
+        if self.host_spacing.is_zero() && self.host_spacing_overrides.is_empty() {
+            return Ok(());
+        }
+        let Some(host) = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_lowercase))
+        else {
+            return Ok(());
+        };
+        let spacing = self.spacing_for(&host);
+        if spacing.is_zero() {
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        let slot = {
+            let Ok(mut slots) = self.host_slots.lock() else {
+                return Ok(());
+            };
+            let next = slots.get(&host).copied().unwrap_or(now).max(now);
+            if next.saturating_duration_since(now) >= budget {
+                return Err(NetworkError::Timeout);
+            }
+            slots.insert(host, next + spacing);
+            next
+        };
+        tokio::time::sleep_until(slot).await;
+        Ok(())
     }
 
     /// The client for one request, honouring a per-engine proxy.
@@ -338,8 +423,12 @@ impl Network {
         Ok(client)
     }
 
-    /// A different user agent on every call, like upstream's rotation.
+    /// A different user agent on every call, like upstream's rotation, unless
+    /// `outgoing.identified_ua` is enabled.
     pub fn user_agent(&self) -> String {
+        if let Some(identified) = &self.identified {
+            return identified.clone();
+        }
         if self.user_agents.is_empty() {
             return default_user_agent();
         }
@@ -454,9 +543,26 @@ impl Network {
             }
         }
 
+        let _media_slot = if max_bytes.is_some() {
+            let permit =
+                tokio::time::timeout_at(deadline, self.media_slots.clone().acquire_owned())
+                    .await
+                    .map_err(|_| NetworkError::Timeout)?
+                    .map_err(|_| NetworkError::Build("media limiter closed".into()))?;
+            Some(permit)
+        } else {
+            None
+        };
         let mut attempt = 0;
         loop {
             attempt += 1;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(NetworkError::Timeout);
+            }
+            if max_bytes.is_none() {
+                self.wait_for_host_slot(&request.url, remaining).await?;
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(NetworkError::Timeout);
@@ -656,6 +762,18 @@ fn is_retryable(error: &NetworkError) -> bool {
     }
 }
 
+/// Fixed identifiable User-Agent for SafeRustXNG when `outgoing.identified_ua` is enabled.
+pub fn identified_user_agent(contact: &str) -> String {
+    let base = format!(
+        "saferustxng/{} (+https://github.com/yuzolabs/SafeRustXNG",
+        env!("CARGO_PKG_VERSION")
+    );
+    match contact.trim() {
+        "" => format!("{base})"),
+        contact => format!("{base}; {contact})"),
+    }
+}
+
 /// The default user agent, mirroring upstream's `searxng_useragent`.
 pub fn default_user_agent() -> String {
     build_user_agents()
@@ -840,6 +958,11 @@ mod tests {
             suffix: String::new(),
             retries: 0,
             counter: AtomicUsize::new(0),
+            identified: None,
+            host_spacing: Duration::ZERO,
+            host_spacing_overrides: Vec::new(),
+            host_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
+            media_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MEDIA)),
             resolver: crate::media_fetch::validated_resolver(Vec::new()),
             engine_hosts: Arc::new(std::collections::BTreeSet::new()),
         };
@@ -1147,6 +1270,84 @@ mod tests {
 
     fn allowed_by_default(previous: Option<&reqwest::Url>, target: &reqwest::Url) -> bool {
         redirect_allowed(previous, target, false, &std::collections::BTreeSet::new())
+    }
+
+    #[tokio::test]
+    async fn media_fetches_release_their_slot() {
+        let network = Network::from_settings(&crate::settings::Settings::defaults()).unwrap();
+        assert_eq!(
+            network.media_slots.available_permits(),
+            MAX_CONCURRENT_MEDIA,
+            "the media budget must start full"
+        );
+        for _ in 0..(MAX_CONCURRENT_MEDIA + 2) {
+            let request = EngineRequest::get("https://media.invalid/x.png");
+            let outcome = network
+                .fetch_image(request, Duration::from_millis(50), 1024)
+                .await;
+            assert!(outcome.is_err(), "an unresolvable host cannot succeed");
+            assert_eq!(
+                network.media_slots.available_permits(),
+                MAX_CONCURRENT_MEDIA,
+                "a failed media read must not leak its slot"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn media_reads_are_bounded_by_the_slot_count() {
+        let network = Network::from_settings(&crate::settings::Settings::defaults()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_MEDIA {
+            held.push(
+                network
+                    .media_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("the budget starts full"),
+            );
+        }
+        assert!(
+            network.media_slots.clone().try_acquire_owned().is_err(),
+            "the budget must not grow past MAX_CONCURRENT_MEDIA"
+        );
+    }
+
+    #[test]
+    fn proxy_keys_select_the_scheme_they_name() {
+        let mut outgoing = crate::settings::Outgoing::default();
+        outgoing
+            .proxies
+            .insert("https".into(), "socks5h://127.0.0.1:9050".into());
+        assert!(
+            build_client(&outgoing, None, reqwest::redirect::Policy::none(), None).is_ok(),
+            "an https-only route must build"
+        );
+
+        outgoing.proxies.clear();
+        outgoing
+            .proxies
+            .insert("fpt".into(), "socks5h://127.0.0.1:9050".into());
+        let error = match build_client(&outgoing, None, reqwest::redirect::Policy::none(), None) {
+            Ok(_) => panic!("an unknown proxy key is a configuration error"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("unsupported proxy key"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn identified_user_agent_uses_saferustxng_branding() {
+        assert_eq!(
+            identified_user_agent(""),
+            format!(
+                "saferustxng/{} (+https://github.com/yuzolabs/SafeRustXNG)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        assert!(identified_user_agent("ops@example.test").ends_with("; ops@example.test)"));
     }
 
     #[tokio::test]

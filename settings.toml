@@ -93,7 +93,7 @@ max_redirects = 20
 keepalive_expiry = 5.0
 using_tor_proxy = false
 
-# 上流へ出るときの全体プロキシ（設定したプロキシ URL は reqwest::Proxy::all として全スキームの通信に適用される）。
+# 上流へ出るときの全体プロキシ（all / http / https のスキームごとに登録する。未知のキーは起動エラー）。
 # 削除されたエンジンをプロキシ設定で有効化することはできない。
 # エンジン個別のプロキシは各 [[engines]] の proxy で指定できる。
 # [outgoing.proxies]

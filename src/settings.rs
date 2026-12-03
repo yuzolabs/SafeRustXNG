@@ -467,6 +467,15 @@ pub struct Outgoing {
     pub keepalive_expiry: f64,
     pub proxies: BTreeMap<String, String>,
     pub using_tor_proxy: bool,
+    /// When enabled, send a fixed `saferustxng/<version>` User-Agent instead
+    /// of rotating browser User-Agent strings. Defaults to false in SafeRustXNG.
+    pub identified_ua: bool,
+    /// Optional contact (email or URL) appended to the identified User-Agent.
+    pub contact: String,
+    /// Minimum pause between two requests to the same host, in milliseconds (0 disables).
+    pub host_spacing_ms: u64,
+    /// Per-host overrides for `host_spacing_ms`, keyed by exact host or parent domain.
+    pub host_spacing_overrides: BTreeMap<String, u64>,
 }
 
 impl Default for Outgoing {
@@ -484,6 +493,10 @@ impl Default for Outgoing {
             keepalive_expiry: 5.0,
             proxies: BTreeMap::new(),
             using_tor_proxy: false,
+            identified_ua: false,
+            contact: String::new(),
+            host_spacing_ms: 0,
+            host_spacing_overrides: BTreeMap::new(),
         }
     }
 }
