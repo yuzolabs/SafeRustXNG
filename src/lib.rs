@@ -31,7 +31,6 @@ pub mod deep_research;
 pub mod engine;
 pub mod engines;
 pub mod external_bangs;
-pub mod i18n;
 pub mod locales;
 pub mod localindex;
 mod media_fetch;
@@ -44,7 +43,6 @@ pub mod results;
 pub mod settings;
 pub mod version;
 pub mod web;
-pub mod wikidata_infobox;
 
 pub use aggregator::{SearchRequest, SearchResponse, Searcher};
 pub use engine::EngineRegistry;

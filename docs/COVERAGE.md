@@ -67,7 +67,7 @@ python3 tools/coverage.py /path/to/searxng settings.toml
 | プラグイン 12 種 | 11 移植済み（hostnames / tracker_url_remover / time_zone / calculator / hash / oa_doi / self_info / unit_converter / ahmia_filter / tor_check / infinite_scroll） |
 | アンサーラー | statistics / random / weather |
 | favicons | 実装（`/favicon_proxy`、キャッシュ付き） |
-| i18n | 57 ロケール（`tools/import_translations.py` で生成） |
-| wikidata インフォボックス | `src/wikidata_infobox.rs` |
+| i18n（UI 翻訳） | 未提供。UI は単一テンプレートで、`src/locales.rs` のロケール一覧（57）だけを提供する（未使用の翻訳カタログを削除） |
+| wikidata インフォボックス | 未提供（未使用実装を削除。`engines/wikidata.rs` の検索は残る） |
 | valkey / redis キャッシュ | 実装（TTL + LRU のメモリ内キャッシュと Valkey / Redis バックエンドに対応、`src/cache.rs`） |
 | botdetection / limiter.toml | 部分（信頼プロキシ配下の実 IP 解決、CIDR 許可/拒否リスト、スライディング窓 IP 制限、ステートレス HMAC link token 等、`src/web/limiter.rs`） |
