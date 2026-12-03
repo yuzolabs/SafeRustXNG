@@ -53,8 +53,11 @@ that the vulnerable serializer was invoked by this application.
 The [security workflow](.github/workflows/security.yml) defines a pinned `cargo-audit 0.22.2` check called by CI,
 with daily and manual triggers, retaining the full JSON report and log.
 [Audit policy](tools/check_audit.py) rejects vulnerabilities, new warnings, incomplete reports and an expired baseline.
-The [temporary baseline](.github/security-baseline.json) expires on **2026-12-03** and permits these findings:
-maintenance warnings for `basic-toml 0.1.10`, `fxhash 0.2.1` and `unsafe-libyaml 0.2.11`.
+The [temporary baseline](.github/security-baseline.json) expires on **2027-06-04** and permits one finding:
+the maintenance warning for `chrono 0.4.45` (`RUSTSEC-2026-0543`, direct timestamp parsing/formatting dependency).
+Earlier maintenance and vulnerability findings (`basic-toml`, `unsafe-libyaml`, `fxhash`, `libsqlite3-sys`, `libz-sys`,
+`cookie`, `url`, `rustix`, and yanked `pin-project-lite`) have been resolved through dependency updates
+(`yaml_serde 0.10.7`, `askama 0.16`, `rusqlite 0.43`, MSRV 1.89, and lockfile updates).
 No vulnerability or unsoundness findings are permitted.
 
 Updates require review of actual usage, a locked dependency check, tests and platform/MSRV verification.

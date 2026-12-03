@@ -1,25 +1,16 @@
 {
-  "expires": "2026-12-03",
-  "tracking_issue": "https://github.com/sahenjp/RustXNG/issues/79",
-  "reason": "Known maintenance findings remain visible; no vulnerability or unsoundness findings are allowed. Replace unmaintained dependencies before expiry.",
+  "expires": "2027-06-04",
+  "tracking_issue": "https://github.com/yuzolabs/SafeRustXNG/issues",
+  "reason": "One unmaintained-dependency exception is tracked: chrono 0.4.45 is a direct dependency used across src/ for timestamp parsing and formatting. The advisory marks the crate unmaintained and records no vulnerability, unsoundness or memory-safety finding. Tracked so the audit gate keeps failing on any vulnerability, unsoundness or new warning.",
   "findings": [
     {
-      "id": "RUSTSEC-2026-0374",
+      "id": "RUSTSEC-2026-0543",
       "kind": "unmaintained",
-      "package": "basic-toml",
-      "version": "0.1.10"
-    },
-    {
-      "id": "RUSTSEC-2025-0057",
-      "kind": "unmaintained",
-      "package": "fxhash",
-      "version": "0.2.1"
-    },
-    {
-      "id": "RUSTSEC-2024-0449",
-      "kind": "unmaintained",
-      "package": "unsafe-libyaml",
-      "version": "0.2.11"
+      "package": "chrono",
+      "version": "0.4.45",
+      "reviewed_at": "2026-12-04",
+      "why_it_stays": "SafeRustXNG directly uses chrono across 38 source files for timestamp parsing and formatting; replacing it is deferred to a dedicated migration outside this upstream port.",
+      "exit_condition": "Migrate timestamp handling off chrono (e.g. to jiff or time) or the advisory is withdrawn."
     }
   ]
 }
