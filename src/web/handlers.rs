@@ -856,8 +856,28 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
 /// Render the metrics in the Prometheus exposition format. The engine metric
 /// names are the upstream ones (`searxng_engines_*`).
 fn prometheus_metrics(state: &AppState) -> String {
-    let metrics = state.searcher.metrics.snapshot();
-    let cache = state.searcher.cache.stats();
+    let readiness = crate::diagnostics::Readiness::evaluate(
+        state.settings(),
+        state.searcher.registry.len(),
+        Some(state.searcher.local_index.is_some()),
+    );
+    render_prometheus(
+        &state.searcher.metrics.snapshot(),
+        &state.searcher.cache.stats(),
+        &readiness,
+        &state.limiter.stats(),
+        &state.searcher.engine_snapshots(),
+    )
+}
+
+/// Render the exposition from already-collected snapshots.
+fn render_prometheus(
+    metrics: &crate::metrics::MetricsSnapshot,
+    cache: &crate::cache::CacheStats,
+    readiness: &crate::diagnostics::Readiness,
+    limiter: &super::limiter::LimiterStats,
+    engines: &[crate::engine::state::EngineSnapshot],
+) -> String {
     let mut out = String::new();
     let counter = |name: &str, help: &str, out: &mut String| {
         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
@@ -922,11 +942,6 @@ fn prometheus_metrics(state: &AppState) -> String {
     );
     out.push_str(&format!("searxng_cache_bytes {}\n", cache.bytes));
 
-    let readiness = crate::diagnostics::Readiness::evaluate(
-        state.settings(),
-        state.searcher.registry.len(),
-        Some(state.searcher.local_index.is_some()),
-    );
     gauge(
         "searxng_ready",
         "1 when a search source (engine or local index) is configured",
@@ -952,7 +967,6 @@ fn prometheus_metrics(state: &AppState) -> String {
         u8::from(readiness.local_index)
     ));
 
-    let limiter = state.limiter.stats();
     out.push_str("# HELP searxng_limiter_requests_total Requests seen by the limiter, by verdict\n# TYPE searxng_limiter_requests_total counter\n");
     out.push_str(&format!(
         "searxng_limiter_requests_total{{verdict=\"allowed\"}} {}\n",
@@ -991,7 +1005,9 @@ fn prometheus_metrics(state: &AppState) -> String {
     out.push_str("# HELP searxng_engines_response_time_total_seconds Time spent waiting for an engine\n# TYPE searxng_engines_response_time_total_seconds counter\n");
     out.push_str("# HELP searxng_engines_reliability_total Share of successful requests\n# TYPE searxng_engines_reliability_total gauge\n");
     out.push_str("# HELP searxng_engines_suspended Whether the engine is currently suspended\n# TYPE searxng_engines_suspended gauge\n");
-    for engine in state.searcher.engine_snapshots() {
+    out.push_str("# HELP searxng_engines_resting Whether the engine is resting due to repeated empty results\n# TYPE searxng_engines_resting gauge\n");
+    out.push_str("# HELP searxng_engines_resting_seconds Remaining rest time in seconds\n# TYPE searxng_engines_resting_seconds gauge\n");
+    for engine in engines {
         let label = engine.engine.replace('"', "");
         let reliability = if engine.stats.requests == 0 {
             0.0
@@ -1020,6 +1036,56 @@ fn prometheus_metrics(state: &AppState) -> String {
         out.push_str(&format!(
             "searxng_engines_suspended{{engine=\"{label}\"}} {}\n",
             if engine.suspended { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "searxng_engines_resting{{engine=\"{label}\"}} {}\n",
+            if engine.resting { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "searxng_engines_resting_seconds{{engine=\"{label}\"}} {:.3}\n",
+            engine.resting_for
+        ));
+    }
+
+    // Engine health: the circuit breaker and the suspension ladder.
+    out.push_str("# HELP searxng_engines_circuit_state Circuit breaker phase; 1 for the phase named by the state label\n# TYPE searxng_engines_circuit_state gauge\n");
+    out.push_str("# HELP searxng_engines_circuit_failure_ratio Failure share of the circuit rolling window\n# TYPE searxng_engines_circuit_failure_ratio gauge\n");
+    out.push_str("# HELP searxng_engines_circuit_samples Outcomes currently in the circuit rolling window\n# TYPE searxng_engines_circuit_samples gauge\n");
+    out.push_str("# HELP searxng_engines_circuit_open_seconds Seconds until the open circuit allows a trial\n# TYPE searxng_engines_circuit_open_seconds gauge\n");
+    out.push_str("# HELP searxng_engines_suspended_seconds Remaining suspension time in seconds\n# TYPE searxng_engines_suspended_seconds gauge\n");
+    out.push_str("# HELP searxng_engines_consecutive_failures Consecutive failures since the last success\n# TYPE searxng_engines_consecutive_failures gauge\n");
+    for engine in engines {
+        let label = engine.engine.replace('"', "");
+        for state in [
+            crate::engine::state::CircuitState::Closed,
+            crate::engine::state::CircuitState::HalfOpen,
+            crate::engine::state::CircuitState::Open,
+        ] {
+            out.push_str(&format!(
+                "searxng_engines_circuit_state{{engine=\"{label}\",state=\"{}\"}} {}\n",
+                state.as_str(),
+                u8::from(engine.circuit == state)
+            ));
+        }
+        out.push_str(&format!(
+            "searxng_engines_circuit_failure_ratio{{engine=\"{label}\"}} {:.6}\n",
+            engine.circuit_failure_ratio
+        ));
+        out.push_str(&format!(
+            "searxng_engines_circuit_samples{{engine=\"{label}\"}} {}\n",
+            engine.circuit_samples
+        ));
+        out.push_str(&format!(
+            "searxng_engines_circuit_open_seconds{{engine=\"{label}\"}} {:.3}\n",
+            engine.circuit_open_for
+        ));
+        out.push_str(&format!(
+            "searxng_engines_suspended_seconds{{engine=\"{label}\"}} {:.3}\n",
+            engine.suspended_for
+        ));
+        out.push_str(&format!(
+            "searxng_engines_consecutive_failures{{engine=\"{label}\"}} {}\n",
+            engine.consecutive_failures
         ));
     }
     out.push_str("# EOF\n");
@@ -1304,6 +1370,93 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("42")
         );
+    }
+
+    #[test]
+    fn prometheus_exposition_includes_circuit_and_suspension_series() {
+        let metrics = crate::metrics::MetricsSnapshot {
+            uptime: 12.5,
+            searches: 7,
+            engine_requests: 21,
+            engine_errors: 2,
+            engine_timeouts: 1,
+            results: 40,
+            cache_hits: 3,
+            response_2xx: 5,
+            response_3xx: 0,
+            response_4xx: 1,
+            response_5xx: 0,
+            search_duration_micros: 2_500_000,
+            search_duration_count: 7,
+        };
+        let cache = crate::cache::CacheStats {
+            hit: 3,
+            miss: 4,
+            entries: 2,
+            bytes: 1024,
+            error: 1,
+        };
+        let readiness = crate::diagnostics::Readiness {
+            ready: true,
+            engines: 1,
+            local_index: false,
+            reasons: Vec::new(),
+        };
+        let limiter = crate::web::limiter::LimiterStats {
+            enabled: true,
+            allowed: 9,
+            challenged: 1,
+            blocked: 0,
+            tracked: 2,
+        };
+        let engines = vec![crate::engine::state::EngineSnapshot {
+            engine: "example".to_string(),
+            stats: crate::engine::state::EngineStats {
+                requests: 10,
+                results: 20,
+                errors: 2,
+                timeouts: 1,
+                http_errors: 1,
+                total_time: 1.5,
+            },
+            consecutive_failures: 2,
+            suspended: true,
+            suspended_for: 45.25,
+            suspension_reason: Some("captcha".to_string()),
+            resting: false,
+            resting_for: 0.0,
+            circuit: crate::engine::state::CircuitState::Open,
+            circuit_open_for: 18.5,
+            circuit_failure_ratio: 0.75,
+            circuit_samples: 12,
+        }];
+        let rendered = render_prometheus(&metrics, &cache, &readiness, &limiter, &engines);
+        assert!(
+            rendered
+                .contains("searxng_engines_circuit_state{engine=\"example\",state=\"closed\"} 0\n")
+        );
+        assert!(
+            rendered.contains(
+                "searxng_engines_circuit_state{engine=\"example\",state=\"half-open\"} 0\n"
+            )
+        );
+        assert!(
+            rendered
+                .contains("searxng_engines_circuit_state{engine=\"example\",state=\"open\"} 1\n")
+        );
+        assert!(
+            rendered
+                .contains("searxng_engines_circuit_failure_ratio{engine=\"example\"} 0.750000\n")
+        );
+        assert!(rendered.contains("searxng_engines_circuit_samples{engine=\"example\"} 12\n"));
+        assert!(
+            rendered.contains("searxng_engines_circuit_open_seconds{engine=\"example\"} 18.500\n")
+        );
+        assert!(
+            rendered.contains("searxng_engines_suspended_seconds{engine=\"example\"} 45.250\n")
+        );
+        assert!(rendered.contains("searxng_engines_consecutive_failures{engine=\"example\"} 2\n"));
+        assert!(rendered.ends_with("# EOF\n"));
     }
 
     #[test]

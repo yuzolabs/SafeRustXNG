@@ -266,6 +266,52 @@ pub struct EngineSnapshot {
     pub circuit_samples: u64,
 }
 
+impl EngineSnapshot {
+    /// The state of a configured engine that has not run yet.
+    pub fn idle(engine: &str) -> Self {
+        Self {
+            engine: engine.to_string(),
+            stats: EngineStats::default(),
+            consecutive_failures: 0,
+            suspended: false,
+            suspended_for: 0.0,
+            suspension_reason: None,
+            resting: false,
+            resting_for: 0.0,
+            circuit: CircuitState::Closed,
+            circuit_open_for: 0.0,
+            circuit_failure_ratio: 0.0,
+            circuit_samples: 0,
+        }
+    }
+
+    /// The state of a configured engine that could not be initialised.
+    pub fn unavailable(engine: &str, reason: &str) -> Self {
+        Self {
+            suspended: true,
+            suspension_reason: Some(format!("could not be initialised: {reason}")),
+            ..Self::idle(engine)
+        }
+    }
+
+    /// Circuit phase as a human-readable label (see [`CircuitState::as_str`]).
+    pub fn circuit_label(&self) -> &'static str {
+        self.circuit.as_str()
+    }
+
+    /// Failure share of the rolling window as a percentage, rounded to one
+    /// decimal for display.
+    pub fn circuit_failure_percent(&self) -> f64 {
+        (self.circuit_failure_ratio * 1_000.0).round() / 10.0
+    }
+
+    /// Remaining open time rounded up to whole seconds; 0 unless the circuit
+    /// is open.
+    pub fn circuit_open_seconds(&self) -> u64 {
+        self.circuit_open_for.ceil() as u64
+    }
+}
+
 /// Thread safe map of engine states.
 #[derive(Debug, Default)]
 pub struct EngineStates {
@@ -413,6 +459,28 @@ impl EngineStates {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+    }
+
+    /// Snapshot every configured engine, including the ones that never ran
+    /// and any that failed to initialise.
+    pub fn snapshot_configured(
+        &self,
+        configured: &[String],
+        failed: &[(String, String)],
+    ) -> Vec<EngineSnapshot> {
+        let mut snapshots = self.snapshot();
+        for name in configured {
+            if !snapshots.iter().any(|snapshot| &snapshot.engine == name) {
+                snapshots.push(EngineSnapshot::idle(name));
+            }
+        }
+        for (name, reason) in failed {
+            if !snapshots.iter().any(|snapshot| &snapshot.engine == name) {
+                snapshots.push(EngineSnapshot::unavailable(name, reason));
+            }
+        }
+        snapshots.sort_by(|a, b| a.engine.cmp(&b.engine));
+        snapshots
     }
 
     /// Snapshot of every engine that has been used.
@@ -572,6 +640,35 @@ mod tests {
         fresh.record_failure("eng", FailureKind::Other, &settings);
         let captcha = fresh.record_failure("eng", FailureKind::Captcha, &settings);
         assert_eq!(captcha, 3_600);
+    }
+
+    #[test]
+    fn configured_engines_are_reported_before_their_first_request() {
+        let states = EngineStates::new();
+        let names = vec!["zeta".to_string(), "alpha".to_string()];
+        let failed = vec![("kaput".to_string(), "missing api key".to_string())];
+        let idle = states.snapshot_configured(&names, &failed);
+        assert_eq!(
+            idle.iter().map(|s| s.engine.as_str()).collect::<Vec<_>>(),
+            ["alpha", "kaput", "zeta"]
+        );
+        assert!(idle.iter().all(|s| s.circuit == CircuitState::Closed));
+        assert!(
+            idle.iter()
+                .all(|s| s.stats.requests == 0 && s.circuit_samples == 0)
+        );
+        assert!(idle[1].suspended);
+        assert_eq!(
+            idle[1].suspension_reason.as_deref(),
+            Some("could not be initialised: missing api key")
+        );
+
+        let settings = crate::settings::Search::default();
+        states.record_success("zeta", 3, Duration::from_millis(10), &settings);
+        let mixed = states.snapshot_configured(&names, &failed);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[2].engine, "zeta");
+        assert_eq!(mixed[2].stats.requests, 1);
     }
 
     #[test]

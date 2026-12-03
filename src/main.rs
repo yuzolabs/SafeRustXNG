@@ -133,12 +133,23 @@ async fn main() -> ExitCode {
             searcher.registry.len(),
             Some(searcher.local_index.is_some()),
         );
+        // No search has run yet, so only the circuit policy can be reported
+        // here. The live per-engine phases are on `/stats` and `/metrics`.
+        let circuit = &searcher.settings.search.circuit;
         let report = serde_json::json!({
             "ready": readiness.ready,
             "engines": readiness.engines,
             "local_index": readiness.local_index,
             "reasons": readiness.reasons,
             "warnings": warnings,
+            "circuit": {
+                "enabled": circuit.enabled,
+                "window": circuit.window,
+                "failure_ratio": circuit.failure_ratio,
+                "minimum_samples": circuit.minimum_samples,
+                "open_seconds": circuit.open_seconds,
+                "max_open_seconds": circuit.max_open_seconds,
+            },
         });
         println!("{report}");
         return ExitCode::SUCCESS;

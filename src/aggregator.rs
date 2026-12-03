@@ -1043,7 +1043,8 @@ impl Searcher {
 
     /// Engine statistics for `/stats`.
     pub fn engine_snapshots(&self) -> Vec<EngineSnapshot> {
-        self.states.snapshot()
+        self.states
+            .snapshot_configured(&self.registry.names(), self.registry.failed())
     }
 }
 
