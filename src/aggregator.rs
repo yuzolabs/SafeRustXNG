@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::Cache;
-use crate::engine::state::{EngineSnapshot, EngineStates};
+use crate::engine::state::{CircuitAdmission, CircuitState, EngineSnapshot, EngineStates};
 use crate::engine::{EngineHandle, EngineItem, EngineRegistry, FailureKind};
 use crate::metrics::Metrics;
 use crate::network::Network;
@@ -162,6 +162,18 @@ struct EngineOutcome {
     items: Result<Vec<EngineItem>, FailureKind>,
     elapsed: Duration,
     suspended: bool,
+    /// Overrides the reported error type. The circuit breaker skips an engine
+    /// without a `FailureKind` of its own, and "unexpected error" would hide
+    /// the reason from the result page.
+    reason: Option<&'static str>,
+}
+
+/// Result label for an engine the circuit breaker left out of the rotation.
+fn circuit_reason(state: CircuitState) -> &'static str {
+    match state {
+        CircuitState::HalfOpen => "circuit half-open",
+        _ => "circuit open",
+    }
 }
 
 /// Runs searches against the configured engines.
@@ -370,9 +382,10 @@ impl Searcher {
             match outcome.items {
                 Ok(items) => container.extend(&outcome.engine, outcome.weight, items),
                 Err(kind) => {
+                    let error_type = outcome.reason.unwrap_or_else(|| kind.error_type());
                     container.add_unresponsive_engine(
                         &outcome.engine,
-                        kind.error_type(),
+                        error_type,
                         outcome.suspended,
                     );
                 }
@@ -543,10 +556,10 @@ impl Searcher {
                 items: Err(kind),
                 elapsed: Duration::ZERO,
                 suspended: true,
+                reason: None,
             };
         }
 
-        let started = Instant::now();
         // engine ごとの timeout は残り時間で上限を切る。締め切りを過ぎていれば走らせない。
         let Some(timeout) = engine_budget(engine.timeout(), deadline, Instant::now()) else {
             return EngineOutcome {
@@ -555,8 +568,33 @@ impl Searcher {
                 items: Err(FailureKind::Timeout),
                 elapsed: Duration::ZERO,
                 suspended: false,
+                reason: None,
             };
         };
+
+        // The circuit is the softer layer behind the suspension check: an
+        // engine the window judged unhealthy waits here until its trial.
+        match self.states.circuit_admission(&name, &self.settings.search) {
+            CircuitAdmission::Allow | CircuitAdmission::Trial => {}
+            CircuitAdmission::Skip { state, remaining } => {
+                tracing::debug!(
+                    engine = %name,
+                    circuit = state.as_str(),
+                    remaining = ?remaining,
+                    "engine circuit open, skipping"
+                );
+                return EngineOutcome {
+                    engine: name,
+                    weight,
+                    items: Err(FailureKind::Other),
+                    elapsed: Duration::ZERO,
+                    suspended: true,
+                    reason: Some(circuit_reason(state)),
+                };
+            }
+        }
+
+        let started = Instant::now();
 
         Metrics::incr(&self.metrics.engine_requests, 1);
         let items = self.run_engine_inner(engine, request, timeout).await;
@@ -583,6 +621,7 @@ impl Searcher {
             items,
             elapsed,
             suspended: false,
+            reason: None,
         }
     }
 
@@ -675,6 +714,9 @@ impl Searcher {
             let stats = &snapshot.stats;
             let rank = if snapshot.suspended {
                 3
+            } else if snapshot.circuit == CircuitState::Open {
+                // The circuit skips it anyway; do not spend a tier on it.
+                4
             } else if stats.requests == 0 {
                 1
             } else if stats.results > 0 {
@@ -935,6 +977,28 @@ where
         .serialize(serializer)
 }
 
+/// Human-readable label for an unresponsive engine entry.
+pub fn unresponsive_text(error_type: &str, suspended: bool) -> String {
+    let mut text = match error_type {
+        "timeout" => "Timeout".to_string(),
+        "access denied" => "Access denied".to_string(),
+        "captcha" => "CAPTCHA".to_string(),
+        "too many requests" => "Too many requests".to_string(),
+        "http error" => "HTTP error".to_string(),
+        "parsing error" => "Parsing error".to_string(),
+        "suspended" => "Suspended".to_string(),
+        "resting" => "Resting: no results lately".to_string(),
+        "circuit open" => "Circuit open: skipped after repeated failures".to_string(),
+        "circuit half-open" => "Circuit half-open: trial in progress".to_string(),
+        _ => "Unexpected error".to_string(),
+    };
+    let explains_itself = error_type == "resting" || error_type.starts_with("circuit ");
+    if suspended && !explains_itself && text != "Suspended" {
+        text = format!("Suspended: {text}");
+    }
+    text
+}
+
 /// `[[engine, "Translated error"]]`, the shape upstream uses.
 fn serialize_unresponsive<S>(
     engines: &[UnresponsiveEngine],
@@ -947,20 +1011,10 @@ where
     let mut pairs: Vec<(String, String)> = engines
         .iter()
         .map(|engine| {
-            let mut text = match engine.error_type.as_str() {
-                "timeout" => "Timeout".to_string(),
-                "access denied" => "Access denied".to_string(),
-                "captcha" => "CAPTCHA".to_string(),
-                "too many requests" => "Too many requests".to_string(),
-                "http error" => "HTTP error".to_string(),
-                "parsing error" => "Parsing error".to_string(),
-                "suspended" => "Suspended".to_string(),
-                _ => "Unexpected error".to_string(),
-            };
-            if engine.suspended && text != "Suspended" {
-                text = format!("Suspended: {text}");
-            }
-            (engine.engine.clone(), text)
+            (
+                engine.engine.clone(),
+                unresponsive_text(&engine.error_type, engine.suspended),
+            )
         })
         .collect();
     pairs.sort();
@@ -1286,6 +1340,31 @@ mod tests {
                 "timeout_limit {value} must fall back"
             );
         }
+    }
+
+    #[test]
+    fn unresponsive_text_formats_circuit_and_resting_states() {
+        assert_eq!(
+            unresponsive_text("parsing error", true),
+            "Suspended: Parsing error"
+        );
+        assert_eq!(unresponsive_text("timeout", false), "Timeout");
+        assert_eq!(
+            unresponsive_text("resting", true),
+            "Resting: no results lately"
+        );
+        assert_eq!(
+            unresponsive_text("circuit open", true),
+            "Circuit open: skipped after repeated failures"
+        );
+        assert_eq!(
+            unresponsive_text("circuit half-open", true),
+            "Circuit half-open: trial in progress"
+        );
+        assert_eq!(
+            unresponsive_text("anything else", false),
+            "Unexpected error"
+        );
     }
 
     #[test]

@@ -71,6 +71,24 @@ authority_weight = 8.0
 # 何件の上位結果を埋め込みで並べ替えるか
 embedding_topk = 25
 
+# --- サーキットブレーカー（統計レイヤ）---
+# 401/403/429/CAPTCHA は suspended_times で即休止する。こちらは
+# タイムアウト・解析失敗・HTTP エラーのように「時々失敗する」エンジンを、
+# 直近の結果から外す。開いた回路は open_seconds 後に半開になり、1 回だけ
+# 試す。その試行が成功すれば閉じ、失敗すれば待ち時間を倍にして開き直す
+# （上限 max_open_seconds）。403 などの hard block はこの窓には数えない。
+[search.circuit]
+enabled = true
+# 直近何回の結果を窓として見るか
+window = 20
+# 窓の失敗率がこの値以上で開く（0 < failure_ratio <= 1）
+failure_ratio = 0.6
+# これだけ結果が貯まるまでは失敗率を判断しない（window 以下）
+minimum_samples = 10
+# 最初に開く秒数。半開の試行に失敗するたびに倍になる
+open_seconds = 30
+max_open_seconds = 600
+
 [ui]
 default_theme = "simple"
 default_locale = "en"

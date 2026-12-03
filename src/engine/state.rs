@@ -2,14 +2,14 @@
 //! error handling in `searx/engines/__init__.py` (`ban_time_on_fail`,
 //! `max_ban_time_on_fail` and `suspended_times`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use super::FailureKind;
-use crate::settings::Search;
+use crate::settings::{CircuitSettings, Search};
 
 /// Counters kept per engine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -33,6 +33,193 @@ impl EngineStats {
     }
 }
 
+/// Circuit breaker phase of one engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitState {
+    /// Normal operation.
+    #[default]
+    Closed,
+    /// The engine is skipped until the open period is over.
+    Open,
+    /// The open period is over: one trial is allowed, its outcome decides.
+    HalfOpen,
+}
+
+impl CircuitState {
+    /// Stable label used by `/stats` and the unresponsive-engine reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::HalfOpen => "half-open",
+        }
+    }
+}
+
+/// What the circuit breaker decides for the engine that is about to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitAdmission {
+    /// Run the engine; it is part of the normal rotation.
+    Allow,
+    /// Run the engine as the single half-open trial.
+    Trial,
+    /// Leave the engine out of this search.
+    Skip {
+        /// `Open`, or `HalfOpen` while another trial is running.
+        state: CircuitState,
+        /// Time until the circuit may allow the next trial.
+        remaining: Duration,
+    },
+}
+
+/// Rolling outcome window and transition bookkeeping of one engine.
+#[derive(Debug, Clone, Default)]
+struct Circuit {
+    state: CircuitState,
+    /// The last outcomes, oldest first; `true` marks a failure.
+    outcomes: VecDeque<bool>,
+    /// When an open circuit allows its trial.
+    open_until: Option<Instant>,
+    /// Deadline of the half-open trial that was handed out.
+    trial_until: Option<Instant>,
+    /// Consecutive re-openings, the position in the open-period ladder.
+    open_streak: u32,
+}
+
+impl Circuit {
+    fn failures(&self) -> usize {
+        self.outcomes.iter().filter(|failed| **failed).count()
+    }
+
+    fn failure_ratio(&self) -> f64 {
+        if self.outcomes.is_empty() {
+            0.0
+        } else {
+            self.failures() as f64 / self.outcomes.len() as f64
+        }
+    }
+
+    fn push(&mut self, failed: bool, settings: &CircuitSettings) {
+        self.outcomes.push_back(failed);
+        while self.outcomes.len() > settings.effective_window() {
+            self.outcomes.pop_front();
+        }
+    }
+
+    fn overtaxed(&self, settings: &CircuitSettings) -> bool {
+        self.outcomes.len() >= settings.effective_minimum_samples()
+            && self.failures() > 0
+            && self.failure_ratio() >= settings.effective_failure_ratio()
+    }
+
+    fn open_period(&self, settings: &CircuitSettings) -> Duration {
+        let base = settings.effective_open_seconds();
+        let ceiling = settings.effective_max_open_seconds();
+        let doubled = base.saturating_mul(1u64 << self.open_streak.min(32));
+        Duration::from_secs(doubled.min(ceiling))
+    }
+
+    fn open(&mut self, settings: &CircuitSettings, now: Instant) {
+        self.state = CircuitState::Open;
+        self.open_until = Some(now + self.open_period(settings));
+        self.trial_until = None;
+    }
+
+    fn close(&mut self) {
+        self.state = CircuitState::Closed;
+        self.open_until = None;
+        self.trial_until = None;
+        self.open_streak = 0;
+        self.outcomes.clear();
+    }
+
+    fn record(&mut self, failed: bool, counted: bool, settings: &CircuitSettings, now: Instant) {
+        match self.state {
+            CircuitState::Open => {}
+            CircuitState::HalfOpen => {
+                self.trial_until = None;
+                if failed {
+                    self.open_streak = self.open_streak.saturating_add(1);
+                    self.open(settings, now);
+                } else {
+                    self.close();
+                }
+            }
+            CircuitState::Closed if counted => {
+                self.push(failed, settings);
+                if self.overtaxed(settings) {
+                    self.open_streak = 0;
+                    self.open(settings, now);
+                }
+            }
+            CircuitState::Closed => {}
+        }
+    }
+
+    fn admission(&mut self, settings: &CircuitSettings, now: Instant) -> CircuitAdmission {
+        match self.state {
+            CircuitState::Closed => CircuitAdmission::Allow,
+            CircuitState::Open => match self.open_until {
+                Some(until) if until > now => CircuitAdmission::Skip {
+                    state: CircuitState::Open,
+                    remaining: until - now,
+                },
+                _ => self.grant_trial(settings, now),
+            },
+            CircuitState::HalfOpen => match self.trial_until {
+                Some(until) if until > now => CircuitAdmission::Skip {
+                    state: CircuitState::HalfOpen,
+                    remaining: until - now,
+                },
+                _ => self.grant_trial(settings, now),
+            },
+        }
+    }
+
+    fn grant_trial(&mut self, settings: &CircuitSettings, now: Instant) -> CircuitAdmission {
+        self.state = CircuitState::HalfOpen;
+        self.trial_until = Some(now + self.open_period(settings));
+        CircuitAdmission::Trial
+    }
+
+    fn report_state(&self, now: Instant) -> CircuitState {
+        match self.state {
+            CircuitState::Open if self.open_until.is_none_or(|until| until <= now) => {
+                CircuitState::HalfOpen
+            }
+            state => state,
+        }
+    }
+
+    fn remaining_open(&self, now: Instant) -> Duration {
+        match self.state {
+            CircuitState::Open => self
+                .open_until
+                .map(|until| until.saturating_duration_since(now))
+                .unwrap_or_default(),
+            _ => Duration::ZERO,
+        }
+    }
+}
+
+/// Hard blocks suspend through `suspended_times`; the circuit judges the
+/// softer failures that a suspension does not cover well.
+fn feeds_circuit(kind: FailureKind) -> bool {
+    !matches!(
+        kind,
+        FailureKind::AccessDenied | FailureKind::Captcha | FailureKind::TooManyRequests
+    )
+}
+
+fn observe_circuit(state: &mut EngineState, failed: bool, counted: bool, settings: &Search) {
+    if settings.circuit.enabled {
+        state
+            .circuit
+            .record(failed, counted, &settings.circuit, Instant::now());
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct EngineState {
     consecutive_failures: u64,
@@ -43,6 +230,7 @@ struct EngineState {
     quiet_until: Option<Instant>,
     suspended_until: Option<Instant>,
     suspension_reason: Option<String>,
+    circuit: Circuit,
     stats: EngineStats,
 }
 
@@ -55,6 +243,14 @@ pub struct EngineSnapshot {
     pub suspended: bool,
     pub suspended_for: f64,
     pub suspension_reason: Option<String>,
+    /// Circuit breaker phase (`closed`, `open` or `half_open`).
+    pub circuit: CircuitState,
+    /// Seconds until a half-open trial is allowed; 0 unless the circuit is open.
+    pub circuit_open_for: f64,
+    /// Failure share of the rolling window.
+    pub circuit_failure_ratio: f64,
+    /// Outcomes currently in the rolling window.
+    pub circuit_samples: u64,
 }
 
 /// Thread safe map of engine states.
@@ -69,7 +265,12 @@ impl EngineStates {
     }
 
     fn with_state<T>(&self, engine: &str, action: impl FnOnce(&mut EngineState) -> T) -> T {
-        let mut states = self.states.lock().expect("engine states are not poisoned");
+        // A panic elsewhere must not turn every later search into a panic:
+        // recover the guard like the response cache does.
+        let mut states = self
+            .states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let state = states.entry(engine.to_string()).or_default();
         action(state)
     }
@@ -98,6 +299,16 @@ impl EngineStates {
         })
     }
 
+    /// Consult the circuit breaker before starting an engine.
+    pub fn circuit_admission(&self, engine: &str, settings: &Search) -> CircuitAdmission {
+        if !settings.circuit.enabled {
+            return CircuitAdmission::Allow;
+        }
+        self.with_state(engine, |state| {
+            state.circuit.admission(&settings.circuit, Instant::now())
+        })
+    }
+
     /// Record a successful request.
     pub fn record_success(
         &self,
@@ -107,6 +318,7 @@ impl EngineStates {
         settings: &Search,
     ) {
         self.with_state(engine, |state| {
+            observe_circuit(state, false, true, settings);
             state.consecutive_failures = 0;
             if results == 0 {
                 state.empty_streak += 1;
@@ -133,6 +345,7 @@ impl EngineStates {
     /// Record a failure and return the suspension time in seconds (0 = none).
     pub fn record_failure(&self, engine: &str, kind: FailureKind, settings: &Search) -> u64 {
         self.with_state(engine, |state| {
+            observe_circuit(state, true, feeds_circuit(kind), settings);
             state.stats.errors += 1;
             if kind == FailureKind::Timeout {
                 state.stats.timeouts += 1;
@@ -167,14 +380,17 @@ impl EngineStates {
     pub fn reset(&self) {
         self.states
             .lock()
-            .expect("engine states are not poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
     }
 
     /// Snapshot of every engine that has been used.
     pub fn snapshot(&self) -> Vec<EngineSnapshot> {
         let now = Instant::now();
-        let states = self.states.lock().expect("engine states are not poisoned");
+        let states = self
+            .states
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut snapshots: Vec<EngineSnapshot> = states
             .iter()
             .map(|(engine, state)| {
@@ -189,6 +405,10 @@ impl EngineStates {
                     suspended,
                     suspended_for,
                     suspension_reason: state.suspension_reason.clone(),
+                    circuit: state.circuit.report_state(now),
+                    circuit_open_for: state.circuit.remaining_open(now).as_secs_f64(),
+                    circuit_failure_ratio: state.circuit.failure_ratio(),
+                    circuit_samples: state.circuit.outcomes.len() as u64,
                 }
             })
             .collect();
@@ -230,5 +450,206 @@ mod tests {
         let snapshot = states.snapshot();
         assert_eq!(snapshot[0].stats.results, 3);
         assert_eq!(snapshot[0].consecutive_failures, 0);
+    }
+
+    fn circuit_search(circuit: CircuitSettings) -> Search {
+        Search {
+            circuit,
+            ..Default::default()
+        }
+    }
+
+    fn circuit(window: usize, minimum_samples: usize, ratio: f64) -> CircuitSettings {
+        CircuitSettings {
+            window,
+            minimum_samples,
+            failure_ratio: ratio,
+            open_seconds: 30,
+            max_open_seconds: 600,
+            ..Default::default()
+        }
+    }
+
+    fn expire_open_period(states: &EngineStates, engine: &str) {
+        states.with_state(engine, |state| {
+            state.circuit.open_until = Some(Instant::now() - Duration::from_secs(1));
+            state.circuit.trial_until = None;
+        });
+    }
+
+    fn circuit_of(states: &EngineStates, engine: &str) -> EngineSnapshot {
+        states
+            .snapshot()
+            .into_iter()
+            .find(|snapshot| snapshot.engine == engine)
+            .expect("the engine is tracked")
+    }
+
+    #[test]
+    fn circuit_opens_when_the_window_reaches_the_failure_ratio() {
+        let states = EngineStates::new();
+        let settings = circuit_search(circuit(4, 4, 0.5));
+
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        states.record_success("eng", 1, Duration::from_millis(20), &settings);
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        assert_eq!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Allow
+        );
+
+        states.record_success("eng", 1, Duration::from_millis(20), &settings);
+        match states.circuit_admission("eng", &settings) {
+            CircuitAdmission::Skip { state, remaining } => {
+                assert_eq!(state, CircuitState::Open);
+                assert!(remaining > Duration::ZERO);
+            }
+            other => panic!("the circuit must be open at the threshold, got {other:?}"),
+        }
+
+        let snapshot = circuit_of(&states, "eng");
+        assert_eq!(snapshot.circuit, CircuitState::Open);
+        assert!(snapshot.circuit_open_for > 0.0);
+        assert_eq!(snapshot.circuit_samples, 4);
+        assert!((snapshot.circuit_failure_ratio - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_window_below_the_failure_ratio_stays_closed() {
+        let states = EngineStates::new();
+        let settings = circuit_search(circuit(4, 4, 0.5));
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        for _ in 0..3 {
+            states.record_success("eng", 1, Duration::from_millis(20), &settings);
+        }
+        assert_eq!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Allow
+        );
+        assert_eq!(circuit_of(&states, "eng").circuit, CircuitState::Closed);
+    }
+
+    #[test]
+    fn an_open_circuit_allows_one_trial_after_the_open_period() {
+        let states = EngineStates::new();
+        let settings = circuit_search(circuit(2, 2, 1.0));
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+
+        assert!(matches!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Skip {
+                state: CircuitState::Open,
+                ..
+            }
+        ));
+        expire_open_period(&states, "eng");
+        assert_eq!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Trial
+        );
+        assert!(matches!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Skip {
+                state: CircuitState::HalfOpen,
+                ..
+            }
+        ));
+        assert_eq!(circuit_of(&states, "eng").circuit, CircuitState::HalfOpen);
+    }
+
+    #[test]
+    fn a_successful_trial_closes_the_circuit() {
+        let states = EngineStates::new();
+        let settings = circuit_search(circuit(2, 2, 1.0));
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        expire_open_period(&states, "eng");
+        assert_eq!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Trial
+        );
+
+        states.record_success("eng", 2, Duration::from_millis(30), &settings);
+
+        assert_eq!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Allow
+        );
+        let snapshot = circuit_of(&states, "eng");
+        assert_eq!(snapshot.circuit, CircuitState::Closed);
+        assert_eq!(snapshot.circuit_open_for, 0.0);
+        assert_eq!(snapshot.circuit_samples, 0);
+    }
+
+    #[test]
+    fn a_failed_trial_reopens_with_a_longer_bounded_period() {
+        let states = EngineStates::new();
+        let settings = circuit_search(circuit(2, 2, 1.0));
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        let first = circuit_of(&states, "eng").circuit_open_for;
+        assert!(first > 0.0 && first <= 30.0, "first period: {first}");
+
+        expire_open_period(&states, "eng");
+        assert_eq!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Trial
+        );
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        let second = circuit_of(&states, "eng").circuit_open_for;
+        assert_eq!(circuit_of(&states, "eng").circuit, CircuitState::Open);
+        assert!(second > 55.0 && second <= 60.0, "second period: {second}");
+
+        let states = EngineStates::new();
+        let settings = circuit_search(CircuitSettings {
+            max_open_seconds: 45,
+            ..circuit(2, 2, 1.0)
+        });
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        expire_open_period(&states, "eng");
+        assert_eq!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Trial
+        );
+        states.record_failure("eng", FailureKind::Timeout, &settings);
+        let capped = circuit_of(&states, "eng").circuit_open_for;
+        assert!(capped > 40.0 && capped <= 45.0, "capped period: {capped}");
+    }
+
+    #[test]
+    fn a_disabled_circuit_never_opens() {
+        let states = EngineStates::new();
+        let settings = circuit_search(CircuitSettings {
+            enabled: false,
+            ..circuit(2, 2, 1.0)
+        });
+        for _ in 0..10 {
+            states.record_failure("eng", FailureKind::Timeout, &settings);
+            assert_eq!(
+                states.circuit_admission("eng", &settings),
+                CircuitAdmission::Allow
+            );
+        }
+        let snapshot = circuit_of(&states, "eng");
+        assert_eq!(snapshot.circuit, CircuitState::Closed);
+        assert_eq!(snapshot.circuit_samples, 0);
+    }
+
+    #[test]
+    fn hard_blocks_do_not_feed_the_circuit() {
+        let states = EngineStates::new();
+        let settings = circuit_search(circuit(2, 2, 1.0));
+
+        states.record_failure("eng", FailureKind::AccessDenied, &settings);
+        states.record_failure("eng", FailureKind::Captcha, &settings);
+        states.record_failure("eng", FailureKind::TooManyRequests, &settings);
+
+        assert_eq!(
+            states.circuit_admission("eng", &settings),
+            CircuitAdmission::Allow
+        );
+        assert_eq!(circuit_of(&states, "eng").circuit, CircuitState::Closed);
     }
 }

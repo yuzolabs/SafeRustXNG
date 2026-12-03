@@ -384,6 +384,77 @@ pub struct Search {
     pub embedding_weight: f64,
     /// How many of the top results are re-ranked by embedding similarity.
     pub embedding_topk: usize,
+    /// The statistical circuit breaker in front of the engines.
+    pub circuit: CircuitSettings,
+}
+
+/// `[search.circuit]`: the statistical circuit breaker in front of the engines.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CircuitSettings {
+    /// Enable the breaker. Disabled leaves every engine in the rotation.
+    pub enabled: bool,
+    /// Number of recent outcomes the failure rate is measured over.
+    pub window: usize,
+    /// Failure share of the window that opens the circuit (0 < ratio <= 1).
+    pub failure_ratio: f64,
+    /// Outcomes needed before the ratio is trusted.
+    pub minimum_samples: usize,
+    /// First open period in seconds. Every failed half-open trial doubles it.
+    pub open_seconds: u64,
+    /// Ceiling of the doubling open period in seconds.
+    pub max_open_seconds: u64,
+}
+
+impl CircuitSettings {
+    /// Upper bound of `window`; larger values are clamped when used.
+    pub const MAX_WINDOW: usize = 1_000;
+    /// Upper bound of both open periods. Matches the suspension ceiling.
+    pub const MAX_OPEN_SECONDS: u64 = 365 * 24 * 60 * 60;
+
+    /// Window size that is always usable, even when validation was skipped.
+    pub fn effective_window(&self) -> usize {
+        self.window.clamp(1, Self::MAX_WINDOW)
+    }
+
+    /// Failure ratio that is always usable. A non-finite value never opens
+    /// early; it behaves like "only open when everything failed".
+    pub fn effective_failure_ratio(&self) -> f64 {
+        if self.failure_ratio.is_finite() {
+            self.failure_ratio.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Minimum sample count, never above the window it is compared against.
+    pub fn effective_minimum_samples(&self) -> usize {
+        self.minimum_samples.clamp(1, self.effective_window())
+    }
+
+    /// First open period in seconds, at least one.
+    pub fn effective_open_seconds(&self) -> u64 {
+        self.open_seconds.clamp(1, Self::MAX_OPEN_SECONDS)
+    }
+
+    /// Ceiling of the open period, never below the first step.
+    pub fn effective_max_open_seconds(&self) -> u64 {
+        self.max_open_seconds
+            .clamp(self.effective_open_seconds(), Self::MAX_OPEN_SECONDS)
+    }
+}
+
+impl Default for CircuitSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            window: 20,
+            failure_ratio: 0.6,
+            minimum_samples: 10,
+            open_seconds: 30,
+            max_open_seconds: 600,
+        }
+    }
 }
 
 /// Search execution strategy, upstream's default is "parallel".
@@ -435,6 +506,7 @@ impl Default for Search {
             authority_weight: 8.0,
             embedding_weight: 2.5,
             embedding_topk: 25,
+            circuit: CircuitSettings::default(),
         }
     }
 }
@@ -940,6 +1012,8 @@ impl Settings {
                 )));
             }
         }
+        self.validate_suspension()?;
+        self.validate_circuit()?;
         let mut names: BTreeMap<&str, &str> = BTreeMap::new();
         let mut shortcuts: BTreeMap<&str, &str> = BTreeMap::new();
         for engine in &self.engines {
@@ -968,6 +1042,75 @@ impl Settings {
                     )));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Suspension windows become `Instant + Duration`; a value large enough to
+    /// overflow panics while the engine-state lock is held.
+    fn validate_suspension(&self) -> Result<(), SettingsError> {
+        const MAX_SUSPENSION_SECONDS: u64 = 365 * 24 * 60 * 60;
+        for (reason, seconds) in &self.search.suspended_times {
+            if *seconds > MAX_SUSPENSION_SECONDS {
+                return Err(SettingsError::Validation(format!(
+                    "search.suspended_times.{reason} must be at most {MAX_SUSPENSION_SECONDS} seconds"
+                )));
+            }
+        }
+        if self.search.empty_result_cooldown > MAX_SUSPENSION_SECONDS {
+            return Err(SettingsError::Validation(format!(
+                "search.empty_result_cooldown must be at most {MAX_SUSPENSION_SECONDS} seconds"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate `[search.circuit]` ranges.
+    fn validate_circuit(&self) -> Result<(), SettingsError> {
+        let circuit = &self.search.circuit;
+        if circuit.window == 0 || circuit.window > CircuitSettings::MAX_WINDOW {
+            return Err(SettingsError::Validation(format!(
+                "search.circuit.window must be 1-{}, got {}",
+                CircuitSettings::MAX_WINDOW,
+                circuit.window
+            )));
+        }
+        if !circuit.failure_ratio.is_finite()
+            || circuit.failure_ratio <= 0.0
+            || circuit.failure_ratio > 1.0
+        {
+            return Err(SettingsError::Validation(format!(
+                "search.circuit.failure_ratio must be in (0, 1], got {}",
+                circuit.failure_ratio
+            )));
+        }
+        if circuit.minimum_samples == 0 {
+            return Err(SettingsError::Validation(
+                "search.circuit.minimum_samples must be greater than 0".into(),
+            ));
+        }
+        if circuit.minimum_samples > circuit.window {
+            return Err(SettingsError::Validation(format!(
+                "search.circuit.minimum_samples ({}) must not exceed search.circuit.window ({})",
+                circuit.minimum_samples, circuit.window
+            )));
+        }
+        if circuit.open_seconds == 0 || circuit.open_seconds > CircuitSettings::MAX_OPEN_SECONDS {
+            return Err(SettingsError::Validation(format!(
+                "search.circuit.open_seconds must be 1-{} seconds, got {}",
+                CircuitSettings::MAX_OPEN_SECONDS,
+                circuit.open_seconds
+            )));
+        }
+        if circuit.max_open_seconds < circuit.open_seconds
+            || circuit.max_open_seconds > CircuitSettings::MAX_OPEN_SECONDS
+        {
+            return Err(SettingsError::Validation(format!(
+                "search.circuit.max_open_seconds must be {}-{} seconds, got {}",
+                circuit.open_seconds,
+                CircuitSettings::MAX_OPEN_SECONDS,
+                circuit.max_open_seconds
+            )));
         }
         Ok(())
     }
@@ -1639,6 +1782,78 @@ engines:
                 "search.timeout_limit = {value} ({name}) must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn suspension_windows_stay_within_a_year() {
+        let mut settings = Settings::defaults();
+        settings
+            .search
+            .suspended_times
+            .insert("SearxEngineAccessDenied".into(), 365 * 24 * 60 * 60);
+        settings.validate().expect("a year is allowed");
+        settings
+            .search
+            .suspended_times
+            .insert("SearxEngineAccessDenied".into(), 365 * 24 * 60 * 60 + 1);
+        assert!(
+            settings.validate().is_err(),
+            "a window larger than a year is rejected"
+        );
+
+        let mut settings = Settings::defaults();
+        settings.search.empty_result_cooldown = 366 * 24 * 60 * 60;
+        assert!(settings.validate().is_err(), "the cooldown is bounded too");
+    }
+
+    #[test]
+    fn the_circuit_breaker_is_validated_and_clamped() {
+        let mut settings = Settings::defaults();
+        assert_eq!(settings.search.circuit, CircuitSettings::default());
+        assert_eq!(settings.search.circuit, Search::default().circuit);
+        settings
+            .validate()
+            .expect("the shipped circuit settings are valid");
+
+        settings.search.circuit.window = 0;
+        assert!(settings.validate().is_err());
+        settings.search.circuit = CircuitSettings::default();
+
+        settings.search.circuit.failure_ratio = 0.0;
+        assert!(settings.validate().is_err());
+        settings.search.circuit.failure_ratio = 1.5;
+        assert!(settings.validate().is_err());
+        settings.search.circuit.failure_ratio = f64::NAN;
+        assert!(settings.validate().is_err());
+        settings.search.circuit = CircuitSettings::default();
+
+        settings.search.circuit.minimum_samples = 0;
+        assert!(settings.validate().is_err());
+        settings.search.circuit.minimum_samples = 21;
+        assert!(settings.validate().is_err());
+        settings.search.circuit = CircuitSettings::default();
+
+        settings.search.circuit.open_seconds = 0;
+        assert!(settings.validate().is_err());
+        settings.search.circuit.open_seconds = 30;
+        settings.search.circuit.max_open_seconds = 29;
+        assert!(settings.validate().is_err());
+        settings.search.circuit.max_open_seconds = CircuitSettings::MAX_OPEN_SECONDS + 1;
+        assert!(settings.validate().is_err());
+
+        let clamped = CircuitSettings {
+            window: 0,
+            minimum_samples: 0,
+            failure_ratio: 2.0,
+            open_seconds: 0,
+            max_open_seconds: 0,
+            ..CircuitSettings::default()
+        };
+        assert_eq!(clamped.effective_window(), 1);
+        assert_eq!(clamped.effective_minimum_samples(), 1);
+        assert_eq!(clamped.effective_failure_ratio(), 1.0);
+        assert_eq!(clamped.effective_open_seconds(), 1);
+        assert_eq!(clamped.effective_max_open_seconds(), 1);
     }
 
     #[test]
