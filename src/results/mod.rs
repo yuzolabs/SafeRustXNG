@@ -638,11 +638,6 @@ fn merge_infobox(origin: &mut Infobox, other: &Infobox) {
     }
 }
 
-/// URL からホストだけを抜く（転載は別ドメインの再掲のみを指す）。
-fn url_host(url: &str) -> &str {
-    url.split(['/', ':']).nth(3).unwrap_or("")
-}
-
 /// タイトルを正規化する（転載判定用）。
 ///
 /// NFKC 相当の大文字小文字・記号・空白の揺れを吸収する。ただし数字列は残す
@@ -678,29 +673,22 @@ fn title_numbers(title: &str) -> Vec<String> {
     out
 }
 
-/// 語の Dice 係数（正規化済みタイトルの類似度）。
-fn title_dice(a: &str, b: &str) -> f64 {
-    let words_a: std::collections::BTreeSet<&str> = a.split_whitespace().collect();
-    let words_b: std::collections::BTreeSet<&str> = b.split_whitespace().collect();
-    if words_a.is_empty() && words_b.is_empty() {
-        return 1.0;
-    }
-    let overlap = words_a.intersection(&words_b).count();
-    2.0 * overlap as f64 / (words_a.len() + words_b.len()) as f64
-}
-
 /// 転載の統合（distillation）。
 ///
 /// 統合条件はすべてを満たす場合のみ（誤統合は根拠を失わせるので最悪）:
-///  1. 正規化タイトルの完全一致
+///  1. 正規化タイトルの完全一致（正規化後は空白を含まないため語集合 Dice は
+///     常に 1.0 になり、別途の類似度検査は意味を持たない）
 ///  2. 数字列の完全一致（版番号・CVE 番号の違いは別の記事）
-///  3. Dice >= 0.95（語集合の類似）
+///  3. 異なるホスト間（同一ホストの別ページは転載ではない）
 ///
 /// 統合時はスコアの高い方を代表とし、engines / positions / merged_sources を寄せる。
 fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
     if results.len() < 2 {
         return;
     }
+    // 正規化タイトル → keep 内の位置。同じタイトルを持つ結果だけが転載候補
+    // なので、ペア比較をバケツ内に限定して入力サイズに対してほぼ線形にする。
+    let mut buckets: HashMap<String, Vec<usize>> = HashMap::new();
     let mut keep: Vec<SearchResult> = Vec::with_capacity(results.len());
     'outer: for mut candidate in results.drain(..) {
         let cand_norm = normalize_title_for_dedup(&candidate.title);
@@ -711,45 +699,59 @@ fn distill_transfers(results: &mut Vec<SearchResult>, _query_terms: &[String]) {
             continue 'outer;
         }
         let cand_nums = title_numbers(&candidate.title);
-        for existing in keep.iter_mut() {
-            // 転載は「別ドメインでの再掲」。同じホストの別ページ（例: サイト内の一覧と詳細）は
-            // タイトルが似ていても別のページなので統合しない。
-            if url_host(&existing.url) == url_host(&candidate.url) {
-                continue;
-            }
-            let ex_norm = normalize_title_for_dedup(&existing.title);
-            if ex_norm != cand_norm {
-                continue;
-            }
-            if title_numbers(&existing.title) != cand_nums {
-                continue; // 数字が違う = 別の記事（版番号・CVE 番号が違う）
-            }
-            if title_dice(&ex_norm, &cand_norm) < 0.95 {
-                continue;
-            }
-            // 転載として統合する。代表（existing）に寄せる。
-            let merged_label = format!("{} | {}", candidate.title, candidate.url);
-            existing.merged_sources.push(merged_label);
-            for engine in candidate.engines.drain(..) {
-                if !existing.engines.contains(&engine) {
-                    existing.engines.push(engine);
+        if let Some(indices) = buckets.get(&cand_norm) {
+            for &index in indices {
+                let existing = &mut keep[index];
+                // 転載は「別ドメインでの再掲」。同じホストの別ページ（例: サイト内の一覧と詳細）は
+                // タイトルが似ていても別のページなので統合しない。モバイル/AMP/www の
+                // 表記揺れは同一発行者なので content_host で正規化して比較する。
+                if content_host(&existing.url) == content_host(&candidate.url) {
+                    continue;
                 }
+                if title_numbers(&existing.title) != cand_nums {
+                    continue; // 数字が違う = 別の記事（版番号・CVE 番号が違う）
+                }
+                // 転載として統合する。スコアの高い方を代表にし、吸収された側の
+                // 出所を merged_sources に記録する（代表自身を指す項目は残さない）。
+                let candidate_wins = candidate.score > existing.score;
+                let absorbed = if candidate_wins {
+                    format!("{} | {}", existing.title, existing.url)
+                } else {
+                    format!("{} | {}", candidate.title, candidate.url)
+                };
+                existing.merged_sources.push(absorbed);
+                for source in candidate.merged_sources.drain(..) {
+                    if !existing.merged_sources.contains(&source) {
+                        existing.merged_sources.push(source);
+                    }
+                }
+                // engines / positions は並行配列: 新しく加わる engine の分だけ
+                // 対応する position を足す（同一 engine の重複は position も畳む）。
+                let positions = std::mem::take(&mut candidate.positions);
+                for (engine, position) in candidate.engines.drain(..).zip(positions) {
+                    if !existing.engines.contains(&engine) {
+                        existing.engines.push(engine);
+                        existing.positions.push(position);
+                    }
+                }
+                if candidate_wins {
+                    // より強い結果を代表にする。タイトルの正規化形は統合条件で
+                    // 一致済みなので、入れ替えてもバケツの所属は変わらない。
+                    std::mem::swap(&mut existing.url, &mut candidate.url);
+                    std::mem::swap(&mut existing.title, &mut candidate.title);
+                    std::mem::swap(&mut existing.content, &mut candidate.content);
+                    std::mem::swap(&mut existing.score, &mut candidate.score);
+                    std::mem::swap(
+                        &mut existing.relevance_score,
+                        &mut candidate.relevance_score,
+                    );
+                }
+                continue 'outer;
             }
-            existing.positions.append(&mut candidate.positions);
-            if existing.score < candidate.score {
-                // より強い結果を代表にする
-                std::mem::swap(&mut existing.url, &mut candidate.url);
-                std::mem::swap(&mut existing.title, &mut candidate.title);
-                std::mem::swap(&mut existing.content, &mut candidate.content);
-                std::mem::swap(&mut existing.score, &mut candidate.score);
-                std::mem::swap(
-                    &mut existing.relevance_score,
-                    &mut candidate.relevance_score,
-                );
-            }
-            continue 'outer;
         }
+        let index = keep.len();
         keep.push(candidate);
+        buckets.entry(cand_norm).or_default().push(index);
     }
     *results = keep;
 }
@@ -767,57 +769,82 @@ fn merge_near_duplicates(results: &mut Vec<SearchResult>) {
     if results.len() < 2 {
         return;
     }
+    let mut buckets: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut grams: Vec<Option<BTreeSet<String>>> = Vec::with_capacity(results.len());
     let mut keep: Vec<SearchResult> = Vec::with_capacity(results.len());
     'outer: for mut candidate in results.drain(..) {
         let candidate_host = content_host(&candidate.url);
         let candidate_title = normalize_title_for_dedup(&candidate.title);
         if candidate_host.is_empty() || candidate_title.is_empty() {
             keep.push(candidate);
+            grams.push(None);
             continue 'outer;
         }
         let Some(candidate_grams) = body_grams(&candidate.content) else {
             keep.push(candidate);
+            grams.push(None);
             continue 'outer;
         };
-        for existing in keep.iter_mut() {
-            if content_host(&existing.url) != candidate_host {
-                continue;
-            }
-            if normalize_title_for_dedup(&existing.title) != candidate_title {
-                continue;
-            }
-            let Some(existing_grams) = body_grams(&existing.content) else {
-                continue;
-            };
-            let overlap = existing_grams.intersection(&candidate_grams).count();
-            let dice = 2.0 * overlap as f64 / (existing_grams.len() + candidate_grams.len()) as f64;
-            if dice < 0.9 {
-                continue;
-            }
-            // Keep the stronger result as the representative and record where
-            // the other address came from, the same way distillation does.
-            existing
-                .merged_sources
-                .push(format!("{} | {}", candidate.title, candidate.url));
-            for engine in candidate.engines.drain(..) {
-                if !existing.engines.contains(&engine) {
-                    existing.engines.push(engine);
+        let key = (candidate_host, candidate_title);
+        if let Some(indices) = buckets.get(&key) {
+            for &index in indices {
+                let existing = &mut keep[index];
+                if grams[index].is_none() {
+                    grams[index] = body_grams(&existing.content);
                 }
+                let Some(existing_grams) = &grams[index] else {
+                    continue;
+                };
+                let overlap = existing_grams.intersection(&candidate_grams).count();
+                let dice =
+                    2.0 * overlap as f64 / (existing_grams.len() + candidate_grams.len()) as f64;
+                if dice < 0.9 {
+                    continue;
+                }
+                // Keep the stronger result as the representative and record where
+                // the absorbed copy came from, the same way distillation does.
+                let candidate_wins = candidate.score > existing.score;
+                let absorbed = if candidate_wins {
+                    format!("{} | {}", existing.title, existing.url)
+                } else {
+                    format!("{} | {}", candidate.title, candidate.url)
+                };
+                existing.merged_sources.push(absorbed);
+                for source in candidate.merged_sources.drain(..) {
+                    if !existing.merged_sources.contains(&source) {
+                        existing.merged_sources.push(source);
+                    }
+                }
+                // engines / positions は並行配列: 新しく加わる engine の分だけ
+                // 対応する position を足す。
+                let positions = std::mem::take(&mut candidate.positions);
+                for (engine, position) in candidate.engines.drain(..).zip(positions) {
+                    if !existing.engines.contains(&engine) {
+                        existing.engines.push(engine);
+                        existing.positions.push(position);
+                    }
+                }
+                if candidate_wins {
+                    std::mem::swap(&mut existing.url, &mut candidate.url);
+                    std::mem::swap(&mut existing.title, &mut candidate.title);
+                    std::mem::swap(&mut existing.content, &mut candidate.content);
+                    std::mem::swap(&mut existing.score, &mut candidate.score);
+                    std::mem::swap(
+                        &mut existing.relevance_score,
+                        &mut candidate.relevance_score,
+                    );
+                    // 代表が candidate の本文を引き継いだので、4-gram も
+                    // そちらに合わせる（統合条件上 host と正規化タイトルは
+                    // 一致済みで、バケツの所属は変わらない）。
+                    grams[index] = Some(candidate_grams.clone());
+                }
+                continue 'outer;
             }
-            existing.positions.append(&mut candidate.positions);
-            if candidate.score > existing.score {
-                std::mem::swap(&mut existing.url, &mut candidate.url);
-                std::mem::swap(&mut existing.title, &mut candidate.title);
-                std::mem::swap(&mut existing.content, &mut candidate.content);
-                std::mem::swap(&mut existing.score, &mut candidate.score);
-                std::mem::swap(
-                    &mut existing.relevance_score,
-                    &mut candidate.relevance_score,
-                );
-            }
-            continue 'outer;
         }
+        let index = keep.len();
         keep.push(candidate);
+        grams.push(Some(candidate_grams));
+        buckets.entry(key).or_default().push(index);
     }
     *results = keep;
 }
@@ -1520,6 +1547,93 @@ mod tests {
         ];
         distill_transfers(&mut results, &[]);
         assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn the_absorbed_side_is_recorded_when_the_candidate_wins() {
+        // candidate のスコアが高い場合、代表は candidate になる。
+        // merged_sources には吸収された側のタイトル|URL が残り、
+        // 代表自身を指す項目や記録漏れを起こさない。
+        let mut results = vec![
+            sr("PHP の脆弱性対策について", "https://jvn.jp/a", "jvn_vu"),
+            {
+                let mut r = sr(
+                    "PHPの脆弱性対策について",
+                    "https://mirror.example/b",
+                    "bing_web",
+                );
+                r.score = 5.0;
+                r
+            },
+        ];
+        distill_transfers(&mut results, &["php".to_string()]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].url, "https://mirror.example/b",
+            "高スコア側が代表"
+        );
+        assert_eq!(
+            results[0].merged_sources,
+            ["PHP の脆弱性対策について | https://jvn.jp/a"],
+            "吸収された側（jvn.jp）の出所を記録する"
+        );
+    }
+
+    #[test]
+    fn www_and_apex_count_as_the_same_publisher() {
+        // www. と apex は同一発行者。パスの先頭が違っても転載ではないので統合しない。
+        let mut results = vec![
+            sr(
+                "PHP の脆弱性対策について",
+                "https://www.example.com/alpha/post",
+                "e1",
+            ),
+            sr(
+                "PHPの脆弱性対策について",
+                "https://example.com/beta/post",
+                "e2",
+            ),
+        ];
+        distill_transfers(&mut results, &["php".to_string()]);
+        assert_eq!(results.len(), 2, "同一発行者の別ページは統合しない");
+    }
+
+    #[test]
+    fn the_absorbed_side_is_recorded_when_the_candidate_wins_in_near_duplicates() {
+        let body = long_body("インストール手順");
+        let mut existing = SearchResult::new("https://docs.e.test/guide", "Install guide");
+        existing.content = body.clone();
+        let mut candidate = SearchResult::new("https://docs.e.test/guide-print", "Install guide");
+        candidate.content = body;
+        candidate.score = 5.0;
+        let mut results = vec![existing, candidate];
+        merge_near_duplicates(&mut results);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://docs.e.test/guide-print");
+        assert_eq!(
+            results[0].merged_sources,
+            ["Install guide | https://docs.e.test/guide"]
+        );
+    }
+
+    #[test]
+    fn merged_engines_and_positions_stay_parallel() {
+        // 同一 engine が両方の結果を出した場合、engines の重複を畳んだ分だけ
+        // positions も畳む（positions[i] は engines[i] の順位という不変条件）。
+        let body = long_body("インストール手順");
+        let mut existing = SearchResult::new("https://docs.e.test/guide", "Install guide");
+        existing.content = body.clone();
+        existing.engines = vec!["a".to_string()];
+        existing.positions = vec![1];
+        let mut candidate = SearchResult::new("https://docs.e.test/guide-print", "Install guide");
+        candidate.content = body;
+        candidate.engines = vec!["a".to_string(), "b".to_string()];
+        candidate.positions = vec![7, 3];
+        let mut results = vec![existing, candidate];
+        merge_near_duplicates(&mut results);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].engines, ["a", "b"]);
+        assert_eq!(results[0].positions, [1, 3]);
     }
 
     #[test]

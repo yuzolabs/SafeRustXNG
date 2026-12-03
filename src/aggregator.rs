@@ -1720,6 +1720,10 @@ mod tests {
         );
         assert_eq!(unresponsive_text("timeout", false), "Timeout");
         assert_eq!(
+            unresponsive_text("engine panicked", false),
+            "Engine panicked"
+        );
+        assert_eq!(
             unresponsive_text("resting", true),
             "Resting: no results lately"
         );
