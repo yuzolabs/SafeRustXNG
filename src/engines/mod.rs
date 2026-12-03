@@ -25,6 +25,7 @@ pub mod crossref;
 pub mod currency_convert;
 pub mod dailymotion;
 pub mod deepl;
+pub mod deepseek;
 pub mod deezer;
 pub mod devicons;
 pub mod discourse;
@@ -264,6 +265,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "lucide" => lucide::Lucide::from_config(config)?,
         "tineye" => tineye::Tineye::from_config(config)?,
         "deepl" => deepl::Deepl::from_config(config)?,
+        "deepseek" => deepseek::DeepSeek::from_config(config)?,
         "material_icons" => material_icons::MaterialIcons::from_config(config)?,
         "searchzee" => searchzee::SearchZee::from_config(config)?,
         "seekninja" => seekninja::SeekNinja::from_config(config)?,

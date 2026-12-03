@@ -1212,6 +1212,18 @@ shortcut = "exa"
 categories = ["general", "web"]
 disabled = true  # unverified; remove when confirmed working
 
+# DeepSeek Search API. Needs api_key here or DEEPSEEK_API_KEY. Billed per
+# successful request; see https://api-docs.deepseek.com/guides/search
+[[engines]]
+name = "deepseek"
+engine = "deepseek"
+shortcut = "ds"
+categories = ["general", "web"]
+disabled = true
+api_key = ""
+# count = 10            # 1-50
+# need_content = false  # true also returns the full page text
+
 [[engines]]
 name = "freesound"
 engine = "freesound"
