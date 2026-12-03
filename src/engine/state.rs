@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 use super::FailureKind;
 use crate::settings::{CircuitSettings, Search};
 
+/// Consecutive suspensions of one engine climb this ladder and stop at the
+/// last entry: 1 h, 6 h, 24 h, 7 days. The first suspension uses the window
+/// from `search.suspended_times` and later steps never go below it. A
+/// successful request resets the ladder.
+const SUSPENSION_BACKOFF_SECONDS: [u64; 4] = [3_600, 21_600, 86_400, 604_800];
+
 /// Counters kept per engine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EngineStats {
@@ -230,6 +236,9 @@ struct EngineState {
     quiet_until: Option<Instant>,
     suspended_until: Option<Instant>,
     suspension_reason: Option<String>,
+    /// Number of consecutive hard-block suspensions, the backoff ladder
+    /// position. Reset by a successful request.
+    suspension_streak: u64,
     circuit: Circuit,
     stats: EngineStats,
 }
@@ -243,6 +252,10 @@ pub struct EngineSnapshot {
     pub suspended: bool,
     pub suspended_for: f64,
     pub suspension_reason: Option<String>,
+    /// Engine is resting due to repeated empty results.
+    pub resting: bool,
+    /// Remaining rest time in seconds.
+    pub resting_for: f64,
     /// Circuit breaker phase (`closed`, `open` or `half_open`).
     pub circuit: CircuitState,
     /// Seconds until a half-open trial is allowed; 0 unless the circuit is open.
@@ -320,6 +333,7 @@ impl EngineStates {
         self.with_state(engine, |state| {
             observe_circuit(state, false, true, settings);
             state.consecutive_failures = 0;
+            state.suspension_streak = 0;
             if results == 0 {
                 state.empty_streak += 1;
                 if settings.empty_result_limit > 0
@@ -356,7 +370,23 @@ impl EngineStates {
             state.consecutive_failures += 1;
 
             let suspension = match kind.suspension_key() {
-                Some(key) => settings.suspended_times.get(key).copied().unwrap_or(3_600),
+                Some(key) => {
+                    let configured = settings.suspended_times.get(key).copied().unwrap_or(3_600);
+                    // The configured window overrides the first step and stays
+                    // the floor afterwards, so a previously long window never
+                    // shrinks on the second repeat.
+                    let seconds = if state.suspension_streak == 0 {
+                        configured
+                    } else {
+                        SUSPENSION_BACKOFF_SECONDS[(state.suspension_streak as usize)
+                            .min(SUSPENSION_BACKOFF_SECONDS.len() - 1)]
+                        .max(configured)
+                    };
+                    if seconds > 0 {
+                        state.suspension_streak = state.suspension_streak.saturating_add(1);
+                    }
+                    seconds
+                }
                 None => {
                     // Repeated soft failures degrade into a short suspension,
                     // exactly like upstream's ban_time_on_fail.
@@ -394,7 +424,15 @@ impl EngineStates {
         let mut snapshots: Vec<EngineSnapshot> = states
             .iter()
             .map(|(engine, state)| {
-                let (suspended, suspended_for) = match state.suspended_until {
+                let (suspended, suspended_for, suspension_reason) = match state.suspended_until {
+                    Some(until) if until > now => (
+                        true,
+                        (until - now).as_secs_f64(),
+                        state.suspension_reason.clone(),
+                    ),
+                    _ => (false, 0.0, None),
+                };
+                let (resting, resting_for) = match state.quiet_until {
                     Some(until) if until > now => (true, (until - now).as_secs_f64()),
                     _ => (false, 0.0),
                 };
@@ -404,7 +442,9 @@ impl EngineStates {
                     consecutive_failures: state.consecutive_failures,
                     suspended,
                     suspended_for,
-                    suspension_reason: state.suspension_reason.clone(),
+                    suspension_reason,
+                    resting,
+                    resting_for,
                     circuit: state.circuit.report_state(now),
                     circuit_open_for: state.circuit.remaining_open(now).as_secs_f64(),
                     circuit_failure_ratio: state.circuit.failure_ratio(),
@@ -422,12 +462,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn access_denied_suspends_for_a_day() {
+    fn access_denied_suspends_for_an_hour() {
         let states = EngineStates::new();
         let settings = Search::default();
-        let seconds = states.record_failure("google", FailureKind::AccessDenied, &settings);
-        assert_eq!(seconds, 86_400);
-        assert!(states.suspension("google").is_some());
+        let seconds = states.record_failure("duckduckgo", FailureKind::AccessDenied, &settings);
+        assert_eq!(seconds, 3_600);
+        assert!(states.suspension("duckduckgo").is_some());
+    }
+
+    #[test]
+    fn repeated_captchas_back_off_to_seven_days() {
+        let states = EngineStates::new();
+        let settings = Search::default();
+        let ladder: Vec<u64> = (0..6)
+            .map(|_| states.record_failure("eng", FailureKind::Captcha, &settings))
+            .collect();
+        assert_eq!(ladder, [3_600, 21_600, 86_400, 604_800, 604_800, 604_800]);
+    }
+
+    #[test]
+    fn a_configured_window_overrides_the_first_step_only() {
+        let states = EngineStates::new();
+        let mut settings = Search::default();
+        settings
+            .suspended_times
+            .insert("SearxEngineCaptcha".into(), 7_200);
+
+        let first = states.record_failure("eng", FailureKind::Captcha, &settings);
+        let second = states.record_failure("eng", FailureKind::Captcha, &settings);
+        assert_eq!(first, 7_200);
+        assert_eq!(second, 21_600);
+
+        let mut settings = Search::default();
+        settings
+            .suspended_times
+            .insert("SearxEngineCaptcha".into(), 86_400);
+        let states = EngineStates::new();
+        let ladder: Vec<u64> = (0..5)
+            .map(|_| states.record_failure("eng", FailureKind::Captcha, &settings))
+            .collect();
+        assert_eq!(ladder, [86_400, 86_400, 86_400, 604_800, 604_800]);
+    }
+
+    #[test]
+    fn a_success_resets_the_backoff_ladder() {
+        let states = EngineStates::new();
+        let settings = Search::default();
+        states.record_failure("eng", FailureKind::Captcha, &settings);
+        states.record_failure("eng", FailureKind::Captcha, &settings);
+        states.record_success("eng", 1, Duration::from_millis(50), &settings);
+
+        let again = states.record_failure("eng", FailureKind::Captcha, &settings);
+        assert_eq!(again, 3_600);
+    }
+
+    #[test]
+    fn too_many_requests_keeps_its_short_first_window_and_backs_off() {
+        let states = EngineStates::new();
+        let settings = Search::default();
+
+        let first = states.record_failure("eng", FailureKind::TooManyRequests, &settings);
+        let second = states.record_failure("eng", FailureKind::TooManyRequests, &settings);
+        assert_eq!(first, 300);
+        assert_eq!(second, 21_600);
+
+        let fresh = EngineStates::new();
+        fresh.record_failure("eng", FailureKind::Other, &settings);
+        fresh.record_failure("eng", FailureKind::Other, &settings);
+        let captcha = fresh.record_failure("eng", FailureKind::Captcha, &settings);
+        assert_eq!(captcha, 3_600);
+    }
+
+    #[test]
+    fn snapshot_clears_expired_suspension_reason() {
+        let states = EngineStates::new();
+        let settings = Search::default();
+        states.record_failure("eng", FailureKind::Captcha, &settings);
+        states.with_state("eng", |state| {
+            state.suspended_until = Some(Instant::now() - Duration::from_secs(1));
+        });
+        let snapshot = states.snapshot();
+        assert!(!snapshot[0].suspended);
+        assert!(snapshot[0].suspension_reason.is_none());
     }
 
     #[test]

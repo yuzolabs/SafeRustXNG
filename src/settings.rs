@@ -471,14 +471,16 @@ pub enum SearchStrategy {
 impl Default for Search {
     fn default() -> Self {
         let mut suspended_times = BTreeMap::new();
-        suspended_times.insert("SearxEngineAccessDenied".into(), 86_400);
-        suspended_times.insert("SearxEngineCaptcha".into(), 86_400);
-        // A 429 usually clears in minutes; an hour is far too punishing for
-        // a good engine such as Yahoo! JAPAN (upstream defaults to 3600).
+        // Start with an hour and let the backoff ladder in `engine::state`
+        // grow to 6 h -> 24 h -> 7 days on repeats. Upstream's 1/7/15 day
+        // defaults buried engines after a single transient block.
+        suspended_times.insert("SearxEngineAccessDenied".into(), 3_600);
+        suspended_times.insert("SearxEngineCaptcha".into(), 3_600);
+        // A 429 usually clears in minutes; repeated 429s still climb the ladder.
         suspended_times.insert("SearxEngineTooManyRequests".into(), 300);
-        suspended_times.insert("cf_SearxEngineCaptcha".into(), 1_296_000);
-        suspended_times.insert("cf_SearxEngineAccessDenied".into(), 86_400);
-        suspended_times.insert("recaptcha_SearxEngineCaptcha".into(), 604_800);
+        suspended_times.insert("cf_SearxEngineCaptcha".into(), 3_600);
+        suspended_times.insert("cf_SearxEngineAccessDenied".into(), 3_600);
+        suspended_times.insert("recaptcha_SearxEngineCaptcha".into(), 3_600);
         Self {
             safe_search: 0,
             autocomplete: "duckduckgo".into(),
@@ -1352,8 +1354,8 @@ SearxEngineTooManyRequests = 60
 
         let suspended = &settings.search.suspended_times;
         assert_eq!(suspended.get("SearxEngineTooManyRequests"), Some(&60));
-        assert_eq!(suspended.get("SearxEngineCaptcha"), Some(&86_400));
-        assert_eq!(suspended.get("cf_SearxEngineCaptcha"), Some(&1_296_000));
+        assert_eq!(suspended.get("SearxEngineCaptcha"), Some(&3_600));
+        assert_eq!(suspended.get("cf_SearxEngineCaptcha"), Some(&3_600));
     }
 
     #[test]

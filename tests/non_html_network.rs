@@ -110,7 +110,7 @@ async fn html_is_rejected_before_waiting_for_its_body_or_retrying() {
                 assert!(matches!(&error, NetworkError::Status { body, response, .. }
                     if body.is_empty() && response.body.is_empty()));
                 let (kind, suspension) = if status == StatusCode::FORBIDDEN {
-                    (FailureKind::AccessDenied, 86_400)
+                    (FailureKind::AccessDenied, 3_600)
                 } else {
                     (FailureKind::TooManyRequests, 300)
                 };
