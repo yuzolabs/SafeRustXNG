@@ -442,7 +442,7 @@ impl Query {
                 self.languages.push(language);
                 Ok(())
             }
-            None => Err(format!("invalid language parameter: {trimmed:?}")),
+            None => Err(format!("invalid language code: {trimmed}")),
         }
     }
 
@@ -506,11 +506,13 @@ fn language_code_value(value: &str) -> Option<String> {
         return Some(lowered);
     }
     let normalized = normalise_locale(&lowered);
-    if is_language_code(&normalized) {
-        Some(normalized)
-    } else {
-        None
+    if locales::LOCALES
+        .iter()
+        .any(|locale| locale.id.eq_ignore_ascii_case(&normalized))
+    {
+        return Some(normalized);
     }
+    None
 }
 
 fn normalise_locale(value: &str) -> String {
