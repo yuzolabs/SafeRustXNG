@@ -365,7 +365,7 @@ impl Searcher {
                 futures::future::join_all(
                     engines
                         .iter()
-                        .map(|engine| self.run_engine(engine, &request, deadline)),
+                        .map(|engine| self.run_engine_catching(engine, &request, deadline)),
                 )
                 .await
             }
@@ -417,7 +417,7 @@ impl Searcher {
                 let page_outcomes = futures::future::join_all(
                     paging
                         .iter()
-                        .map(|engine| self.run_engine(engine, &deeper, deadline)),
+                        .map(|engine| self.run_engine_catching(engine, &deeper, deadline)),
                 )
                 .await;
                 for outcome in page_outcomes {
@@ -542,6 +542,39 @@ impl Searcher {
         response.answers.extend(answers);
         Metrics::incr(&self.metrics.results, response.results.len() as u64);
         response
+    }
+
+    /// Run one engine, turning a panic into a recorded failure instead of
+    /// losing the whole search.
+    async fn run_engine_catching(
+        &self,
+        engine: &EngineHandle,
+        request: &SearchRequest,
+        deadline: Instant,
+    ) -> EngineOutcome {
+        use futures::FutureExt;
+        let outcome = std::panic::AssertUnwindSafe(self.run_engine(engine, request, deadline))
+            .catch_unwind()
+            .await;
+        match outcome {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                tracing::warn!(engine = %engine.name(), "engine run panicked");
+                self.states.record_failure(
+                    engine.name(),
+                    FailureKind::Other,
+                    &self.settings.search,
+                );
+                EngineOutcome {
+                    engine: engine.name().to_string(),
+                    weight: engine.weight(),
+                    items: Err(FailureKind::Other),
+                    elapsed: Duration::ZERO,
+                    suspended: false,
+                    reason: Some("engine panicked"),
+                }
+            }
+        }
     }
 
     async fn run_engine(
@@ -683,7 +716,7 @@ impl Searcher {
         let mut futures = futures::stream::FuturesUnordered::new();
         for (index, engine) in engines.iter().enumerate() {
             futures.push(async move {
-                let outcome = self.run_engine(engine, request, deadline).await;
+                let outcome = self.run_engine_catching(engine, request, deadline).await;
                 (index, outcome)
             });
         }
@@ -754,7 +787,7 @@ impl Searcher {
             let tier_outcomes = futures::future::join_all(
                 chunk
                     .iter()
-                    .map(|engine| self.run_engine(engine, request, deadline)),
+                    .map(|engine| self.run_engine_catching(engine, request, deadline)),
             )
             .await;
             for outcome in &tier_outcomes {
@@ -1058,6 +1091,7 @@ pub fn unresponsive_text(error_type: &str, suspended: bool) -> String {
         "resting" => "Resting: no results lately".to_string(),
         "circuit open" => "Circuit open: skipped after repeated failures".to_string(),
         "circuit half-open" => "Circuit half-open: trial in progress".to_string(),
+        "engine panicked" => "Engine panicked".to_string(),
         _ => "Unexpected error".to_string(),
     };
     let explains_itself = error_type == "resting" || error_type.starts_with("circuit ");
@@ -1147,6 +1181,7 @@ mod orchestration_tests {
         meta: EngineMeta,
         results: usize,
         build_error: bool,
+        panic_on_build: bool,
         delay: Option<Duration>,
     }
 
@@ -1171,6 +1206,7 @@ mod orchestration_tests {
                 meta,
                 results,
                 build_error,
+                panic_on_build: false,
                 delay: None,
             })
         }
@@ -1190,7 +1226,28 @@ mod orchestration_tests {
                 meta,
                 results,
                 build_error: false,
+                panic_on_build: false,
                 delay: Some(delay),
+            })
+        }
+
+        fn panicking(name: &str, categories: &[&str]) -> EngineHandle {
+            let config = crate::settings::EngineConfig::new(name, "fake", name, categories);
+            let mut meta = EngineMeta::from_config(
+                &config,
+                crate::engine::EngineDefaults {
+                    categories: &["general"],
+                    shortcut: "fake",
+                    ..Default::default()
+                },
+            );
+            meta.categories = categories.iter().map(|c| (*c).to_string()).collect();
+            std::sync::Arc::new(Self {
+                meta,
+                results: 0,
+                build_error: false,
+                panic_on_build: true,
+                delay: None,
             })
         }
     }
@@ -1223,6 +1280,9 @@ mod orchestration_tests {
                 .collect())
         }
         fn build_request(&self, query: &Query, _pageno: u32) -> Result<EngineRequest, EngineError> {
+            if self.panic_on_build {
+                panic!("simulated engine bug");
+            }
             if self.build_error {
                 return Err(EngineError::Message("boom".into()));
             }
@@ -1449,6 +1509,38 @@ mod orchestration_tests {
         let response = searcher.search(request).await;
         assert_eq!(response.results.len(), 6);
         assert!(response.unresponsive_engines.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_panicking_engine_is_a_recorded_failure_not_a_dead_search() {
+        let panic_engine = FakeEngine::panicking("kaput", &["general"]);
+        let good = FakeEngine::slow("good", &["general"], 2, Duration::ZERO);
+        let searcher = searcher(vec![panic_engine, good]);
+        for round in 1..=2 {
+            let response = searcher
+                .search(SearchRequest::new(query("needle", &searcher.registry)))
+                .await;
+            assert!(response.error.is_none(), "round {round}: search answers");
+            assert_eq!(
+                response.results.len(),
+                2,
+                "round {round}: the healthy engine's results survive"
+            );
+            let dead = response
+                .unresponsive_engines
+                .iter()
+                .find(|entry| entry.engine == "kaput")
+                .expect("the panicking engine is listed as unresponsive");
+            assert_eq!(dead.error_type, "engine panicked");
+        }
+        let snapshot = searcher
+            .states
+            .snapshot()
+            .into_iter()
+            .find(|s| s.engine == "kaput")
+            .expect("the panicking engine has state");
+        assert_eq!(snapshot.stats.errors, 2);
+        assert_eq!(snapshot.consecutive_failures, 2);
     }
 
     #[tokio::test]
