@@ -41,7 +41,7 @@ SearXNG のパラメータと衝突しない名前で、LLM のツール呼び�
 
 検索結果ページの HTML 本文取得（旧 `include_raw_content` パラメータおよび `SearchResult.raw_content` フィールド、`search.raw_content_limit` / `search.raw_content_chars` 設定）は削除されました。旧クエリパラメータが指定された場合も無視され、結果 URL への通信は行いません。
 
-**ランキングの差分（`search.relevance_weight` ほか）**: 一般（マルチエンジン）検索では、URL + タイトル + スニペット（`content`）のクエリ語一致度でスコアを補正します（既定 4.0）。**単一エンジン指定ではこのクエリ語一致補正を行わず**、`relevance_weight = 0` にすれば一般検索でもこのクエリ語一致補正のみを無効化できます。ただし、これとは独立に `authority_weight` による権威度補正（`src/results.rs`）や設定時の `embedding_weight` による埋め込み類似度補正（`src/aggregator.rs`）が加わるほか、78 個の HTML エンジンと追加 30 型の削除や外部検索先の応答差もあるため、上流 SearXNG と同一のランキング式や検索結果順位にはなりません。
+**ランキングの差分（`search.relevance_weight` ほか）**: 一般（マルチエンジン）検索では、URL + タイトル + スニペット（`content`）のクエリ語一致度でスコアを補正します（既定 4.0）。**単一エンジン指定ではこのクエリ語一致補正を行わず**、`relevance_weight = 0` にすれば一般検索でもこのクエリ語一致補正のみを無効化できます。ただし、これとは独立に `authority_weight` による権威度補正（`src/results/rank.rs`）や設定時の `embedding_weight` による埋め込み類似度補正（`src/aggregator.rs`）が加わるほか、78 個の HTML エンジンと追加 30 型の削除や外部検索先の応答差もあるため、上流 SearXNG と同一のランキング式や検索結果順位にはなりません。
 
 応答自体の検証も行います。パースは通るが内容が明らかに架空・プレースホルダ・クエリと無関係な応答（上流 issue #6358 の「静かなゴミ混入」）は、結果に混ぜずにエンジンをサスペンドし、`unresponsive_engines` に `Suspicious response` として出します。
 
