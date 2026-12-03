@@ -143,6 +143,15 @@ async fn run_search(
         .clone()
         .filter(|format| !format.is_empty())
         .unwrap_or_else(|| "html".to_string());
+    // Check the limiter before validating the rest of the query: a rejected
+    // request still costs a response, so an invalid one must not be free.
+    if let Some(response) = limiter_response(
+        &state,
+        &format,
+        state.limiter.check(peer.0, &headers, &format),
+    ) {
+        return response;
+    }
     if !settings.search.formats.contains(&format) {
         return format_error(
             &state,
@@ -226,14 +235,7 @@ async fn run_search(
         preferences.language.clone()
     };
 
-    let user = user_info(&headers);
-    if let Some(response) = limiter_response(
-        &state,
-        &format,
-        state.limiter.check(peer.0, &headers, &format),
-    ) {
-        return response;
-    }
+    let user = user_info(&state, &peer, &headers);
 
     let request = SearchRequest {
         query: query.clone(),
@@ -450,7 +452,7 @@ pub async fn autocompleter(
     if let Some(response) = limiter_response(
         &state,
         "json",
-        state.limiter.check(peer.0, &headers, "json"),
+        state.limiter.check(peer.0, &headers, "html"),
     ) {
         return response;
     }
@@ -1112,20 +1114,10 @@ fn preferences_of(headers: &HeaderMap, state: &AppState) -> Preferences {
     )
 }
 
-fn user_info(headers: &HeaderMap) -> UserInfo {
-    let ip = headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .split(',')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_default();
+fn user_info(state: &AppState, peer: &ClientAddr, headers: &HeaderMap) -> UserInfo {
+    // Forwarded headers are only honoured from configured proxies, exactly
+    // as the rate limiter decides; a plugin must not show a spoofed address.
+    let ip = state.limiter.real_ip(peer.0, headers).to_string();
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())

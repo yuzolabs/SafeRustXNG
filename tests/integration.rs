@@ -693,3 +693,42 @@ async fn the_search_form_offers_a_time_range() {
     assert!(body.contains("value=\"week\" selected"));
     assert!(body.contains("Past week"));
 }
+
+#[tokio::test]
+async fn invalid_requests_still_count_against_the_limiter() {
+    let base_url = start_fake_engine().await;
+    let mut settings = settings_for(&base_url);
+    settings.server.limiter = LimiterSettings::Enabled(true);
+    settings.server.limiter_max = 1;
+    settings.server.limiter_window = 60;
+    let app = app(settings);
+
+    // The first request is rejected for its format but still spends the slot.
+    let (status, _, _) = get_uri(&app, "/search?q=rust&format=bogus").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // The next one is refused before validation runs, so a rejection is not a
+    // way to send unlimited invalid requests.
+    let (status, _, _) = get_uri(&app, "/search?q=rust&format=bogus").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn media_proxies_do_not_spend_the_api_window() {
+    let base_url = start_fake_engine().await;
+    let mut settings = settings_for(&base_url);
+    settings.server.image_proxy = true;
+    settings.server.limiter = LimiterSettings::Enabled(true);
+    settings.server.limiter_max = 1;
+    settings.server.limiter_window = 60;
+    let app = app(settings);
+
+    let unsigned = "/image_proxy?url=https%3A%2F%2Fexample.com%2Fa.png";
+    let (status, _, _) = get_uri(&app, unsigned).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body, _) = get_uri(&app, unsigned).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        !body.contains("API_WINDOW"),
+        "media requests are not API traffic: {body}"
+    );
+}
