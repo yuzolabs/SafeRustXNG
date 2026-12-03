@@ -61,6 +61,15 @@ staged_min_results = 10
 early_stop_grace = 0.75
 # URL/タイトルにクエリ語が含まれる結果をどれだけ押し上げるか（0=上流の位置融合のみ）。
 relevance_weight = 4.0
+# 複数の検索元が同じ URL を返したときの加点の強さ（0 で無効）。
+# 一致した検索元の数 n に対し (n-1)/n を掛けて足す。SafeRustXNG の既定は 0.0。
+consensus_weight = 0.0
+# タイトルとスニペットがクエリ語をどれだけ含むかの加点の強さ（0 で無効）。
+# SafeRustXNG の既定は 0.0。
+text_match_weight = 0.0
+# AMP・モバイル版・印刷版の URL と、同一ホスト・同一タイトルで本文が
+# ほぼ同じ結果を 1 件に統合する。SafeRustXNG の既定は false。
+dedup_fuzzy = false
 
 # クエリがサイト名を指すとき、そのサイト内検索（site: 付き）を二段目として実行する。
 site_scoped_retry = false
