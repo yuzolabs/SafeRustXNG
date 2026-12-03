@@ -5,9 +5,11 @@
 //! response cache.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use reqwest::dns::Resolve;
 use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
 use tracing::debug;
@@ -126,15 +128,69 @@ pub struct Network {
     suffix: String,
     retries: u32,
     counter: AtomicUsize,
+    /// Resolver shared by engine clients: configured engine hosts are exempt
+    /// from the global-address rule; every other name is checked once.
+    resolver: Arc<dyn Resolve>,
+}
+
+/// Decoded body bytes accepted from one engine response (8 MiB).
+pub const ENGINE_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Whether an engine redirect may follow from `previous` to `target`.
+fn engine_redirect_allowed(previous: Option<&reqwest::Url>, target: &reqwest::Url) -> bool {
+    let same_origin = previous.is_some_and(|from| {
+        from.scheme() == target.scheme()
+            && from
+                .host_str()
+                .zip(target.host_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && from.port_or_known_default() == target.port_or_known_default()
+    });
+    same_origin || crate::media_fetch::is_public_media_url(target)
+}
+
+/// Hand the shared resolver to reqwest, whose builder wants a sized type.
+struct SharedResolver(Arc<dyn Resolve>);
+
+impl Resolve for SharedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        self.0.resolve(name)
+    }
+}
+
+/// Hosts of operator-configured engine endpoints (`base_url`).
+fn configured_engine_hosts(settings: &Settings) -> Vec<String> {
+    settings
+        .engines
+        .iter()
+        .filter_map(|engine| engine.base_url.as_deref())
+        .filter_map(|base| reqwest::Url::parse(base).ok())
+        .filter_map(|url| url.host_str().map(str::to_string))
+        .collect()
+}
+
+/// Validate every engine redirect hop instead of trusting the initial URL only.
+fn engine_redirect_policy(max_redirects: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_redirects {
+            return attempt.error("too many redirects");
+        }
+        if !engine_redirect_allowed(attempt.previous().last(), attempt.url()) {
+            return attempt.error("redirect target is not a public http(s) URL");
+        }
+        attempt.follow()
+    })
 }
 
 /// Build a client from the outgoing settings, optionally through another proxy.
 fn build_client(
     outgoing: &crate::settings::Outgoing,
     extra_proxy: Option<reqwest::Proxy>,
+    redirect: reqwest::redirect::Policy,
+    resolver: Option<Arc<dyn Resolve>>,
 ) -> Result<reqwest::Client, NetworkError> {
     let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(outgoing.max_redirects))
+        .redirect(redirect)
         .timeout(Duration::from_secs_f64(
             outgoing.max_request_timeout.max(1.0),
         ))
@@ -144,6 +200,9 @@ fn build_client(
         .pool_max_idle_per_host(outgoing.pool_maxsize)
         .danger_accept_invalid_certs(!outgoing.verify)
         .user_agent(default_user_agent());
+    if let Some(resolver) = resolver {
+        builder = builder.dns_resolver(Arc::new(SharedResolver(resolver)));
+    }
     if !outgoing.enable_http2 {
         builder = builder.http1_only();
     }
@@ -170,7 +229,13 @@ impl Network {
 
     pub fn from_settings(settings: &Settings) -> Result<Self, NetworkError> {
         let outgoing = &settings.outgoing;
-        let client = build_client(outgoing, None)?;
+        let resolver = crate::media_fetch::validated_resolver(configured_engine_hosts(settings));
+        let client = build_client(
+            outgoing,
+            None,
+            engine_redirect_policy(outgoing.max_redirects),
+            Some(resolver.clone()),
+        )?;
         let (media_client, media_proxy_blocked) =
             crate::media_fetch::public_media_client(outgoing, &[]).map_err(NetworkError::Build)?;
         Ok(Self {
@@ -183,6 +248,7 @@ impl Network {
             suffix: outgoing.useragent_suffix.clone(),
             retries: outgoing.retries,
             counter: AtomicUsize::new(0),
+            resolver,
         })
     }
 
@@ -201,7 +267,12 @@ impl Network {
         }
         let configured =
             reqwest::Proxy::all(proxy).map_err(|error| NetworkError::Build(error.to_string()))?;
-        let client = build_client(&self.outgoing, Some(configured))?;
+        let client = build_client(
+            &self.outgoing,
+            Some(configured),
+            engine_redirect_policy(self.outgoing.max_redirects),
+            Some(self.resolver.clone()),
+        )?;
         if let Ok(mut cache) = self.proxied.lock() {
             cache.insert(proxy.to_string(), client.clone());
         }
@@ -487,26 +558,18 @@ impl Network {
                 }
                 return Err(error);
             }
-            let body = if let Some(limit) = max_bytes {
-                let mut body = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|error| NetworkError::Transport(error.to_string()))?
-                {
-                    if chunk.len() > limit - body.len() {
-                        return Err(NetworkError::TooLarge(limit));
-                    }
-                    body.extend_from_slice(&chunk);
+            let limit = max_bytes.unwrap_or(ENGINE_MAX_BODY_BYTES);
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| NetworkError::Transport(error.to_string()))?
+            {
+                if chunk.len() > limit - body.len() {
+                    return Err(NetworkError::TooLarge(limit));
                 }
-                body
-            } else {
-                response
-                    .bytes()
-                    .await
-                    .map_err(|error| NetworkError::Transport(error.to_string()))?
-                    .to_vec()
-            };
+                body.extend_from_slice(&chunk);
+            }
             Ok(EngineResponse {
                 status,
                 final_url,
@@ -718,6 +781,7 @@ mod tests {
             suffix: String::new(),
             retries: 0,
             counter: AtomicUsize::new(0),
+            resolver: crate::media_fetch::validated_resolver(Vec::new()),
         };
         let first = network.user_agent();
         let second = network.user_agent();
@@ -939,5 +1003,94 @@ mod tests {
         assert_eq!(classify_status(403, "denied"), FailureKind::AccessDenied);
         assert_eq!(classify_status(429, ""), FailureKind::TooManyRequests);
         assert_eq!(classify_status(500, ""), FailureKind::Http);
+    }
+
+    #[test]
+    fn engine_redirects_may_not_leave_for_a_private_destination() {
+        let engine = reqwest::Url::parse("https://engine.example/search?q=x").unwrap();
+        for (target, expected) in [
+            ("https://engine.example/search?q=y", true),
+            ("https://engine.example:443/other", true),
+            ("https://cdn.example/answer.json", true),
+            ("http://engine.example/other", true),
+            ("https://engine.example:8443/other", true),
+            ("https://127.0.0.1/secret", false),
+            ("https://169.254.169.254/latest/meta-data/", false),
+            ("http://10.1.2.3/admin", false),
+            ("http://localhost:8080/", false),
+            ("http://[::1]/", false),
+            ("file:///etc/passwd", false),
+        ] {
+            let target = reqwest::Url::parse(target).unwrap();
+            assert_eq!(
+                engine_redirect_allowed(Some(&engine), &target),
+                expected,
+                "{target}"
+            );
+        }
+        let private = reqwest::Url::parse("http://127.0.0.1:8080/api").unwrap();
+        assert!(engine_redirect_allowed(
+            Some(&private),
+            &reqwest::Url::parse("http://127.0.0.1:8080/api/v2").unwrap()
+        ));
+        assert!(!engine_redirect_allowed(
+            Some(&private),
+            &reqwest::Url::parse("http://127.0.0.1:9090/admin").unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn engine_redirects_to_private_targets_are_refused() {
+        use axum::Router;
+        use axum::response::Redirect;
+
+        let app =
+            Router::new().fallback(|| async { Redirect::temporary("http://10.255.255.1/secret") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let refused = network
+            .fetch(
+                EngineRequest::get(format!("http://{addr}/search")),
+                Duration::from_secs(5),
+                None,
+                None,
+            )
+            .await;
+        server.abort();
+        let message = match refused {
+            Err(NetworkError::Transport(message)) => message,
+            other => panic!("the redirect has to be refused: {other:?}"),
+        };
+        assert!(message.contains("redirect"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn engine_bodies_are_cut_at_the_engine_limit() {
+        use axum::Router;
+
+        let app = Router::new().fallback(|| async { "A".repeat(ENGINE_MAX_BODY_BYTES + 1) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let result = network
+            .fetch(
+                EngineRequest::get(format!("http://{addr}/search")),
+                Duration::from_secs(10),
+                None,
+                None,
+            )
+            .await;
+        server.abort();
+        assert!(
+            matches!(result, Err(NetworkError::TooLarge(ENGINE_MAX_BODY_BYTES))),
+            "{result:?}"
+        );
     }
 }
