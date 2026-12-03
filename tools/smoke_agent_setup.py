@@ -7,7 +7,8 @@ localhost and checks what an agent relies on:
 * ``/healthz`` answers,
 * ``/config`` reports a ``SafeRustXNG ...`` version and the project ``GIT_URL``,
 * ``/search?format=json&max_results=5`` returns the fake engine's known result,
-* ``/opensearch.xml`` advertises the port actually listened on.
+* ``/opensearch.xml`` advertises the port actually listened on,
+* ``/readyz`` reports ready with the configured engine.
 
 Cases:
 
@@ -27,6 +28,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import http.client
 import http.server
 import json
 import os
@@ -259,9 +261,28 @@ def child_environment(extra: dict) -> dict:
     return env
 
 
-def http_get(url: str) -> tuple:
-    """GET a URL; return (status, content type, body text)."""
-    request = urllib.request.Request(url, headers={"Accept": "*/*"})
+def http_get(url: str, attempts: int = 3) -> tuple:
+    """GET a URL; return (status, content type, body text).
+
+    A keep-alive connection that the server closes while the body is being read
+    surfaces as a platform-specific OSError on Windows (WSAENOTSOCK, 10038).
+    Retrying with a fresh connection is the portable answer.
+    """
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            return _http_get_once(url)
+        except (OSError, http.client.HTTPException) as error:
+            last_error = error
+            if attempt + 1 < attempts:
+                time.sleep(0.2)
+    raise last_error
+
+
+def _http_get_once(url: str) -> tuple:
+    request = urllib.request.Request(
+        url, headers={"Accept": "*/*", "Connection": "close"}
+    )
     try:
         with OPENER.open(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             body = response.read().decode("utf-8", errors="replace")
@@ -380,6 +401,23 @@ def check_search(base: str, fake: FakeMwmbl) -> None:
         raise SmokeFailure(f"fake Mwmbl did not receive the query (got {seen!r})")
 
 
+def check_ready(base: str) -> None:
+    """`/readyz` must agree with the configured sources."""
+    status, _, body = http_get(f"{base}/readyz")
+    if status != 200:
+        raise SmokeFailure(f"/readyz returned HTTP {status}: {body[:300]}")
+    report = json.loads(body)
+    if report.get("ready") is not True:
+        raise SmokeFailure(f"/readyz is not ready: {body[:300]}")
+    engines = report.get("engines")
+    if not isinstance(engines, int) or engines < 1:
+        raise SmokeFailure(f"/readyz reports engines={engines!r}")
+    if report.get("local_index") is not False:
+        raise SmokeFailure(
+            "/readyz reports a local index although the smoke settings disable it"
+        )
+
+
 def check_opensearch(base: str, port: int) -> None:
     status, _, body = http_get(f"{base}/opensearch.xml")
     if status != 200:
@@ -438,6 +476,7 @@ def run_case(
             check_config(base)
             check_search(base, fake)
             check_opensearch(base, expected_port)
+            check_ready(base)
             if unused_port is not None and port_accepts(unused_port):
                 raise SmokeFailure(
                     f"settings port {unused_port} is listening; the override was ignored"
