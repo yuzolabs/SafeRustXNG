@@ -1,6 +1,6 @@
 # SearXNG 互換性の範囲
 
-**結論: 基本的な HTTP API・検索構文・設定・レスポンス形式は上流 SearXNG と互換ですが、下記の明示的な例外があります。** 人向け HTML ページを取得・解析する計 78 エンジン（汎用 `xpath` エンジンを含む）、および検索結果ページの HTML 本文取得（`include_raw_content` / `raw_content`）・HTML クローラー（`rustxng-index crawl`）は削除されており、外部通信には非 HTML `Content-Type` ガードが適用されます。さらに、利用規約上の制約に基づく非 HTML の 30 型と Google 検索候補バックエンドを削除しました。残っている非 HTML（JSON API・Atom/RSS フィード・DB 等）エンジンは公式 API 限定や利用規約への適合を保証するものではなく、エンジン削除前後での同時期・同一環境の比較や商用プロバイダーとの再比較は行っていません（履歴数値を現在の保証として扱うことはできません）。そのほか、エンジン対象範囲、UI のマークアップ、`/stats` の形式、i18n のロケール数（57 / 60）に差分があります。このページは「何が互換で、何が違うか」を検証可能な形でまとめたものです。
+**結論: 基本的な HTTP API・検索構文・設定・レスポンス形式は上流 SearXNG と互換ですが、下記の明示的な例外があります。** 人向け HTML ページを取得・解析する計 78 エンジン（汎用 `xpath` エンジンを含む）、および検索結果ページの HTML 本文取得（`include_raw_content` / `raw_content`）・HTML クローラー（`rustxng-index crawl`）は削除されており、外部通信には非 HTML `Content-Type` ガードが適用されます。さらに、利用規約上の制約に基づく非 HTML の 30 型と Google 検索候補バックエンドを削除しました。残っている非 HTML（JSON API・Atom/RSS フィード・DB 等）エンジンは公式 API 限定や利用規約への適合を保証するものではなく、エンジン削除前後での同時期・同一環境の比較や商用プロバイダーとの再比較は行っていません（履歴数値を現在の保証として扱うことはできません）。そのほか、エンジン対象範囲、UI のマークアップ、`/stats` の形式、i18n（UI の翻訳カタログ）に差分があります。このページは「何が互換で、何が違うか」を検証可能な形でまとめたものです。
 
 ## 互換と言える範囲
 
@@ -9,7 +9,7 @@
 | 検索構文（`!engine` / `!category` / `:lang` / `<timeout` / `!!` / `!!bang`） | **互換** | 上流 `searx/query.py` と同じ判定順・同じ正規化 |
 | 結果の統合（重複排除・スコア・カテゴリ別グループ化） | **基本互換** | `searx/results.py` の `calculate_score` / `get_ordered_results` を基にした重複排除・カテゴリ別グループ化（スコアには `relevance_weight`・`authority_weight`・`embedding_weight` 等の追加補正あり） |
 | `/search` の基本パラメータ名・出力形式（html/json/csv/rss） | **基本互換** | 統合テストで検証（旧拡張の `include_raw_content` は削除・無視、利用可能エンジンは非 HTML のみ） |
-| JSON API の形 | **互換（既定）** | 上流 `get_json_response` の 7 フィールドのみを出力（旧独自拡張の `raw_content` フィールドは削除）。詳細版は `full=1` |
+| JSON API の形 | **互換（既定）** | 上流 `get_json_response` の基本フィールドを出力（旧独自拡張の `raw_content` フィールドは削除）。結果には `relevance_score`（および統合時のみ `merged_sources`）、休止エンジンがある場合のみトップレベルに `suspended_engines` を追加。詳細版は `full=1` |
 | JSON の各要素の形 | **互換** | `answers` = `[{"answer":...}]`、`unresponsive_engines` = `[[engine, "Translated error"]]`、`template` = `"default.html"`、`metadata` = 文字列、`priority` 既定は空文字 |
 | CSV 出力 | **互換** | 上流 `write_csv_response` と同じ列（`title,url,content,host,engine,score,type`）と同じ行種別（result / answer / suggestion / correction） |
 | `/config` | **互換** | 上流と同じフィールド（`brand`、`limiter`、`locales`、`engines[].timeout` などを含む） |
@@ -55,10 +55,10 @@ SearXNG のパラメータと衝突しない名前で、LLM のツール呼び�
 
 | 領域 | 差分 |
 | :--- | :--- |
-| **エンジンの網羅率** | 当初は上流 352 エントリ / 226 型を移植しましたが、その後汎用 `xpath` を含む計 78 個の HTML 取得エンジンと、利用規約上の制約に基づく 30 型を削除しました。現在は非 HTML レスポンスを扱う 135 モジュール / `settings.toml` 153 エントリ（既定有効 76）です。内訳は [COVERAGE.md](COVERAGE.md) |
+| **エンジンの網羅率** | 当初は上流 352 エントリ / 226 型を移植しましたが、その後汎用 `xpath` を含む計 78 個の HTML 取得エンジンと、利用規約上の制約に基づく 30 型を削除し、上流 `v0.40.1` の非 HTML エンジン（`cinii`、`qiita`、`deepseek` および Wikipedia コンパニオン 2 件、すべて既定無効）を選択的に追加しました。現在は非 HTML レスポンスを扱う 138 モジュール / `settings.toml` 158 エントリ（既定有効 76）です。内訳は [COVERAGE.md](COVERAGE.md) |
 | **UI** | 単一テーマ（simple 相当）のみ。上流のテンプレート・テーマ資産とマークアップは非互換 |
-| **i18n** | ロケール一覧は 57（上流は 60）。UI の翻訳カタログは未提供（単一テンプレート） |
-| **`/stats`** | 表示形式が上流と異なる（HTML の内容・`/stats/errors` の形） |
+| **i18n** | UI の翻訳カタログは未提供（単一テンプレートで、UI 文言は英語のみ）。言語・地域のロケール表（`src/locales.rs`）は 110 件 |
+| **`/stats`・`/readyz`・`/stats/errors`** | `/stats` の表示形式は上流と異なる（休止・空結果待機・サーキットブレーカー列を追加）。`/readyz` と `/stats/errors` は運用監視向けの JSON 拡張（契約は [openapi.yaml](openapi.yaml)） |
 | **サブシステム** | プラグイン 11 / 上流 12、favicon は上流の resolver 方式ではない |
 | **キャッシュ** | メモリ内（TTL + LRU）と Valkey / Redis の両方に対応 |
 | **botdetection** | 信頼プロキシの XFF 解決、IP 制限のスライディング窓、リンクトークン、429 応答 |

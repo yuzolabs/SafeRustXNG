@@ -22,6 +22,7 @@ Copy this instruction into an agent that can run commands, or send it this READM
 ## Why SafeRustXNG
 
 SafeRustXNG (<https://github.com/yuzolabs/SafeRustXNG/tree/main>) is a self-hosted metasearch engine written in Rust, based on [SearXNG](https://github.com/searxng/searxng) and derived from [sahenjp/RustXNG](https://github.com/sahenjp/RustXNG), that removes HTML-scraping engines and result-page HTML fetching.
+While keeping crate version `0.26.0`, its non-HTML architecture, and its 76 default-enabled engines, SafeRustXNG selectively incorporates non-HTML security, reliability, observability, engine, and ranking improvements from upstream through `v0.40.1` (`86d190c3d956c2b5ab81e5633f5ef0bb1716af40` via `sahenjp/rustxng-mirror`).
 It combines results from multiple non-HTML API and feed sources into one JSON API and browser UI without fetching result web pages.
 An agent can retrieve search snippets as it needs them and keep the amount of text sent to its model small.
 
@@ -167,11 +168,16 @@ Raw partial-configuration merging now preserves unspecified values. With `use_de
 an empty or omitted engine list stays empty instead of restoring default engines.
 
 - `/healthz`: process health. A successful check does not guarantee upstream search engines are working.
+- `/readyz`: search readiness check (returns HTTP 200 when at least one engine or a readable local index is available, HTTP 503 otherwise, without outbound calls).
 - `/config`: registered engines and public configuration information.
-- `/stats`, `/metrics`: runtime statistics and metrics.
-- Per-engine timeouts, suspension, and empty-result rest handle unavailable sources.
+- `/stats`, `/stats/errors`, `/metrics`: runtime statistics, machine-readable engine health snapshots (including suspension, rest, and circuit-breaker state), and OpenMetrics exposition.
+- `--check-config` and `--check-engines`: offline configuration/readiness check (JSON on stdout) and live engine probe diagnostics.
+- Graceful `SIGTERM` draining bounded by `server.shutdown_grace` (default 10 s).
+- Per-engine timeouts, exponential suspension ladder, empty-result rest, rolling-window circuit breaker (`[search.circuit]`), and `search.early_stop_grace` straggler cutoff.
+- Ported mechanisms that change ranking, deduplication, or outbound requests are off by default: `consensus_weight = 0.0`, `text_match_weight = 0.0`, `dedup_fuzzy = false`, `official_sites = false`, `identified_ua = false`, `host_spacing_ms = 0`. Transfer-mirror merging, the circuit breaker (`[search.circuit]`), `search.early_stop_grace = 0.75`, and the suspension ladder are on by default and can change which results are returned and how quickly.
 - `SAFERUSTXNG_IDLE_TIMEOUT=300`: exit after five minutes without requests.
-- Optional Valkey/Redis cache and database-backed engines support additional deployments.
+- Optional Valkey/Redis cache (namespaced keys with bounded RESP replies) and database-backed engines support additional deployments.
+- Machine-readable HTTP contract in [docs/openapi.yaml](docs/openapi.yaml).
 - The experimental `saferustxng-index` local index is disabled by default and only supports `search` and `stats` on an existing index (HTML crawling is not supported).
 
 The [2026-11-02 audit](docs/AUDIT-2026-11-02.md) is a historical snapshot, not a current closure checklist.
@@ -219,6 +225,7 @@ use `max_results`, domain filters, and client-side projection today.
 | [Benchmarks](docs/BENCHMARK.md) | Earlier performance and quality measurements |
 | [Compatibility](docs/COMPATIBILITY.md) | SearXNG compatibility and differences |
 | [Coverage](docs/COVERAGE.md) | Engine coverage |
+| [OpenAPI](docs/openapi.yaml) | Machine-readable HTTP API contract |
 | [Local index](docs/LOCAL-INDEX.md) | Optional existing local BM25 index (`search` / `stats`; no HTML crawler) |
 | [Audit](docs/AUDIT-2026-11-02.md) | Findings, reproduction logs, and priorities |
 | [Security](SECURITY.md) | Reporting vulnerabilities and dependency advisories |

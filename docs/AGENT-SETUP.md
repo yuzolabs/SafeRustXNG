@@ -15,6 +15,7 @@ Always pass `--port 29483` when starting a binary for the examples below.
 
 ```bash
 curl --fail --max-time 3 http://127.0.0.1:29483/healthz
+curl --fail --max-time 3 http://127.0.0.1:29483/readyz
 curl --fail --max-time 3 http://127.0.0.1:29483/config
 ```
 
@@ -32,7 +33,7 @@ saferustxng --version
 
 ## 2. Build from source (SafeRustXNG `main`)
 
-To obtain the HTML-free implementation, clone the `main` branch of SafeRustXNG and build `saferustxng` from source with a current stable Rust toolchain (Rust 1.88 or newer) and C build prerequisites:
+To obtain the HTML-free implementation, clone the `main` branch of SafeRustXNG and build `saferustxng` from source with a current stable Rust toolchain (Rust 1.89 or newer) and C build prerequisites:
 
 ```bash
 git clone --branch main --single-branch https://github.com/yuzolabs/SafeRustXNG.git

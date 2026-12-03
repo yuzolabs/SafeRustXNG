@@ -22,8 +22,25 @@ Earlier backports addressed dangerous result URL schemes, proxy fallback, cache 
 The security backport of upstream `e62b48e` (#77) adds media-only global IPv4/IPv6 checks, including NAT64.
 Direct DNS resolution rejects the entire answer if it is empty or includes any non-public address, connects using
 the exact checked addresses, and checks redirect destinations. Configured or environment proxies make media reads
-fail closed; `image_proxy = false` also disables favicon fetching. These restrictions do not apply to ordinary
-configured search backends: private search backends remain supported.
+fail closed; `image_proxy = false` also disables favicon fetching.
+
+Selective non-HTML ports through upstream `v0.40.1` (`86d190c3d956c2b5ab81e5633f5ef0bb1716af40`) extend outbound
+and HTTP-layer hardening across engine, cache, research, and web paths:
+
+- **Engine HTTP client validation (`src/network.rs`)**: engine requests validate resolved destinations, keeping
+  global addresses when DNS returns mixed answers and rejecting non-public targets unless the host explicitly matches
+  an operator-configured engine `base_url` / `search_url`. Redirects are checked against the same boundary (blocking
+  cross-engine and non-public redirects, failing closed when a proxy is configured), and engine response bodies are
+  bounded to 8 MiB. Media proxy reads are additionally bounded to 4 concurrent fetches and strip outgoing `Referer`.
+- **Bounded RESP parsing (`src/cache.rs`, `src/engines/valkey_server.rs`)**: Valkey/Redis replies reject oversized
+  bulk lengths (> 64 MiB), excessive array counts, non-ASCII framing, and nesting deeper than 8 before allocating.
+- **HTTP and output bounds (`src/web/`)**: requests cap POST bodies at 64 KiB, query length at 2,048 characters,
+  and `pageno` at 1,000; `timeout_limit` and `language` are validated at entry; CSV cells neutralize leading formula
+  triggers (`=`, `+`, `-`, `@`, tab, CR); rate-limiter checks run before validation and separate JSON/CSV/RSS API
+  windows from HTML/media windows.
+- **Deep research hardening (`src/deep_research.rs`, `src/aggregator.rs`)**: LLM and embedding clients share
+  hardened timeouts, bounded response sizes, and `validate_machine_content_type`, and `/research` enforces overall
+  deadlines and concurrency slots.
 
 `Searcher::new` replaces a blank key or the historical `ultrasecretkey` with a `getrandom`-generated per-instance
 signing key; an explicit operator key is retained. The shipped `settings.toml` leaves `server.secret_key` blank.
