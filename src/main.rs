@@ -19,6 +19,8 @@ OPTIONS:
     -c, --config <FILE>    Settings file (default: $SEARXNG_SETTINGS_PATH)
     -b, --bind <ADDRESS>   Address to listen on (default: server.bind_address)
     -p, --port <PORT>      Port to listen on (default: server.port)
+    --check-config         Validate the settings, build the engines and print
+                           whether this instance can search (no socket is opened)
     -v, --version          Print the version
     -h, --help             Print this help
 
@@ -29,6 +31,7 @@ ENVIRONMENT:
 ";
 
 struct Args {
+    check_config: bool,
     config: Option<PathBuf>,
     bind: Option<String>,
     port: Option<u16>,
@@ -36,6 +39,7 @@ struct Args {
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut args = Args {
+        check_config: false,
         config: None,
         bind: None,
         port: None,
@@ -47,6 +51,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 print!("{HELP}");
                 return Ok(None);
             }
+            "--check-config" => args.check_config = true,
             "-v" | "--version" => {
                 println!("{}", version_string());
                 return Ok(None);
@@ -111,6 +116,7 @@ async fn main() -> ExitCode {
         }
     };
 
+    let warnings = settings.warnings();
     let searcher = match Searcher::new(settings) {
         Ok(searcher) => searcher,
         Err(error) => {
@@ -118,6 +124,25 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    for warning in &warnings {
+        tracing::warn!("{}", warning);
+    }
+    if args.check_config {
+        let readiness = saferustxng::diagnostics::Readiness::evaluate(
+            &searcher.settings,
+            searcher.registry.len(),
+            Some(searcher.local_index.is_some()),
+        );
+        let report = serde_json::json!({
+            "ready": readiness.ready,
+            "engines": readiness.engines,
+            "local_index": readiness.local_index,
+            "reasons": readiness.reasons,
+            "warnings": warnings,
+        });
+        println!("{report}");
+        return ExitCode::SUCCESS;
+    }
     tracing::info!(engines = searcher.registry.len(), "{}", version_string());
 
     let state = AppState::new(searcher);

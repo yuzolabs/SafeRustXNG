@@ -28,6 +28,7 @@ pub mod autocomplete;
 pub mod cache;
 pub mod categories;
 pub mod deep_research;
+pub mod diagnostics;
 pub mod engine;
 pub mod engines;
 pub mod external_bangs;
