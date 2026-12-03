@@ -204,6 +204,22 @@ engine = "wikipedia"
 shortcut = "wp"
 categories = ["general"]
 
+# Companion to "wikipedia": searches the named entities of a long question.
+[[engines]]
+name = "wikipedia entities"
+engine = "wikipedia_entities"
+disabled = true
+shortcut = "wpe"
+categories = ["general"]
+
+# Companion to "wikipedia": any of the topic words of a long question, best match first.
+[[engines]]
+name = "wikipedia any words"
+engine = "wikipedia_any"
+disabled = true
+shortcut = "wpa"
+categories = ["general"]
+
 [[engines]]
 name = "wikidata"
 engine = "wikidata"
