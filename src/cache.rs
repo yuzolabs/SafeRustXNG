@@ -288,6 +288,9 @@ impl Cache {
     }
 }
 
+/// Namespace of the response-cache keys in Valkey / Redis.
+const VALKEY_KEY_PREFIX: &str = "saferustxng:cache:";
+
 /// A cache stored in Valkey / Redis, like the upstream valkey cache backend.
 pub struct ValkeyCache {
     url: String,
@@ -312,7 +315,7 @@ impl ValkeyCache {
         }
     }
 
-    async fn command(&self, args: &[&str]) -> Result<Option<String>, String> {
+    async fn raw_command(&self, args: &[&str]) -> Result<ValkeyReply, String> {
         let mut pooled = self.connection.lock().await;
         // Cancellation must discard the connection.
         let mut connection = match pooled.take() {
@@ -326,8 +329,17 @@ impl ValkeyCache {
         response
     }
 
+    async fn command(&self, args: &[&str]) -> Result<Option<String>, String> {
+        Ok(flatten_reply(self.raw_command(args).await?))
+    }
+
+    fn namespaced(key: &str) -> String {
+        format!("{VALKEY_KEY_PREFIX}{key}")
+    }
+
     pub async fn get(&self, key: &str) -> Option<CachedResponse> {
-        match self.command(&["GET", key]).await {
+        let key = Self::namespaced(key);
+        match self.command(&["GET", &key]).await {
             Ok(Some(payload)) => match decode_response(&payload) {
                 Some(response) => {
                     self.hit.fetch_add(1, Ordering::Relaxed);
@@ -357,7 +369,8 @@ impl ValkeyCache {
             return;
         };
         let ttl = self.ttl.as_secs().max(1).to_string();
-        match self.command(&["SET", key, &payload, "EX", &ttl]).await {
+        let key = Self::namespaced(key);
+        match self.command(&["SET", &key, &payload, "EX", &ttl]).await {
             Ok(_) => {
                 self.entries.fetch_add(1, Ordering::Relaxed);
             }
@@ -367,12 +380,45 @@ impl ValkeyCache {
         }
     }
 
+    /// Drop every entry of this namespace using SCAN + DEL instead of blocking KEYS.
     pub async fn clear(&self) {
-        if let Ok(Some(keys)) = self.command(&["KEYS", "searxng:*"]).await {
-            for key in keys.split('\n') {
-                if !key.is_empty() {
-                    let _ = self.command(&["DEL", key]).await;
+        let pattern = format!("{VALKEY_KEY_PREFIX}*");
+        let mut cursor = "0".to_string();
+        loop {
+            let reply = match self
+                .raw_command(&["SCAN", &cursor, "MATCH", &pattern, "COUNT", "256"])
+                .await
+            {
+                Ok(reply) => reply,
+                Err(_) => return,
+            };
+            let ValkeyReply::Array(items) = reply else {
+                return;
+            };
+            let mut items = items.into_iter();
+            cursor = match items.next() {
+                Some(ValkeyReply::Bulk(Some(value))) | Some(ValkeyReply::Simple(value)) => value,
+                _ => return,
+            };
+            let keys: Vec<String> = match items.next() {
+                Some(ValkeyReply::Array(keys)) => keys
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        ValkeyReply::Bulk(Some(value)) | ValkeyReply::Simple(value) => Some(value),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !keys.is_empty() {
+                let mut args = vec!["DEL"];
+                args.extend(keys.iter().map(String::as_str));
+                if self.raw_command(&args).await.is_err() {
+                    return;
                 }
+            }
+            if cursor == "0" {
+                return;
             }
         }
     }
@@ -467,8 +513,8 @@ impl ValkeyConnection {
         Ok(connection)
     }
 
-    /// Run one command; bulk replies come back as Some(String), nil as None.
-    async fn command(&mut self, args: &[&str]) -> Result<Option<String>, String> {
+    /// Run one command and return its raw reply.
+    async fn command(&mut self, args: &[&str]) -> Result<ValkeyReply, String> {
         use tokio::io::AsyncWriteExt as _;
         let mut request = format!("*{}\r\n", args.len());
         for argument in args {
@@ -482,22 +528,7 @@ impl ValkeyConnection {
             .flush()
             .await
             .map_err(|error| error.to_string())?;
-        match self.read_reply().await? {
-            ValkeyReply::Bulk(value) => Ok(value),
-            ValkeyReply::Simple(value) => Ok(Some(value)),
-            ValkeyReply::Integer(value) => Ok(Some(value.to_string())),
-            ValkeyReply::Nil => Ok(None),
-            ValkeyReply::Array(items) => Ok(Some(
-                items
-                    .into_iter()
-                    .filter_map(|item| match item {
-                        ValkeyReply::Bulk(Some(value)) | ValkeyReply::Simple(value) => Some(value),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )),
-        }
+        self.read_reply().await
     }
 
     fn read_reply(
@@ -558,6 +589,25 @@ enum ValkeyReply {
     Nil,
 }
 
+fn flatten_reply(reply: ValkeyReply) -> Option<String> {
+    match reply {
+        ValkeyReply::Bulk(value) => value,
+        ValkeyReply::Simple(value) => Some(value),
+        ValkeyReply::Integer(value) => Some(value.to_string()),
+        ValkeyReply::Nil => None,
+        ValkeyReply::Array(items) => Some(
+            items
+                .into_iter()
+                .filter_map(|item| match item {
+                    ValkeyReply::Bulk(Some(value)) | ValkeyReply::Simple(value) => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod valkey_tests {
     use super::*;
@@ -589,7 +639,10 @@ mod valkey_tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut first = tokio::io::BufReader::new(stream);
-            assert_eq!(read_command(&mut first).await, ["GET", "first"]);
+            assert_eq!(
+                read_command(&mut first).await,
+                ["GET", "saferustxng:cache:first"]
+            );
             requested.send(()).unwrap();
             cancelled.await.unwrap();
             let payload =
@@ -601,7 +654,10 @@ mod valkey_tests {
 
             let (stream, _) = listener.accept().await.unwrap();
             let mut second = tokio::io::BufReader::new(stream);
-            assert_eq!(read_command(&mut second).await, ["GET", "second"]);
+            assert_eq!(
+                read_command(&mut second).await,
+                ["GET", "saferustxng:cache:second"]
+            );
             let payload =
                 r#"{"status":200,"final_url":"https://second.invalid/","body":"c2Vjb25k"}"#;
             second
@@ -706,5 +762,46 @@ mod valkey_tests {
             decoded.headers.get("content-type").map(String::as_str),
             Some("text/html")
         );
+    }
+
+    #[tokio::test]
+    async fn valkey_clear_scans_the_namespace_and_deletes_matching_keys() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["SCAN", "0", "MATCH", "saferustxng:cache:*", "COUNT", "256"]
+            );
+            stream
+                .get_mut()
+                .write_all(b"*2\r\n$1\r\n7\r\n*1\r\n$19\r\nsaferustxng:cache:a\r\n")
+                .await
+                .unwrap();
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["DEL", "saferustxng:cache:a"]
+            );
+            stream.get_mut().write_all(b":1\r\n").await.unwrap();
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["SCAN", "7", "MATCH", "saferustxng:cache:*", "COUNT", "256"]
+            );
+            stream
+                .get_mut()
+                .write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$19\r\nsaferustxng:cache:b\r\n")
+                .await
+                .unwrap();
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["DEL", "saferustxng:cache:b"]
+            );
+            stream.get_mut().write_all(b":1\r\n").await.unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        cache.clear().await;
+        server.await.unwrap();
     }
 }
