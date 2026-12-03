@@ -104,6 +104,15 @@ impl SearchRequest {
             self.engines.clone()
         }
     }
+
+    fn is_general_search(&self) -> bool {
+        self.engines.is_empty()
+            && !self.query.specific
+            && self.query.engine_refs.is_empty()
+            && self.categories.iter().all(|category| {
+                crate::categories::normalize(category) == crate::categories::GENERAL
+            })
+    }
 }
 
 /// The result of a search, mirroring the fields of upstream's JSON response.
@@ -859,7 +868,7 @@ impl Searcher {
         request: &SearchRequest,
         mut results: Vec<SearchResult>,
     ) -> Vec<SearchResult> {
-        if !self.settings.search.site_scoped_retry || request.engines.len() == 1 {
+        if !self.settings.search.site_scoped_retry || !request.is_general_search() {
             return results;
         }
         let text = request.query.query_text();
@@ -882,8 +891,7 @@ impl Searcher {
 
         let scoped = format!("site:{host} {text}");
         let mut second = request.clone();
-        second.query =
-            crate::query::Query::parse(&scoped, &self.registry, &request.disabled_engines);
+        second.query = request.query.with_query(&scoped);
         second.site_retry_done = true;
         second.timeout_limit = Some(
             request
@@ -1202,15 +1210,16 @@ mod orchestration_tests {
         build_error: bool,
         panic_on_build: bool,
         delay: Option<Duration>,
+        queries: std::sync::Mutex<Vec<Query>>,
     }
 
     impl FakeEngine {
-        fn build(
+        fn build_arc(
             name: &str,
             categories: &[&str],
             results: usize,
             build_error: bool,
-        ) -> EngineHandle {
+        ) -> Arc<Self> {
             let config = crate::settings::EngineConfig::new(name, "fake", name, categories);
             let mut meta = EngineMeta::from_config(
                 &config,
@@ -1227,7 +1236,17 @@ mod orchestration_tests {
                 build_error,
                 panic_on_build: false,
                 delay: None,
+                queries: std::sync::Mutex::new(Vec::new()),
             })
+        }
+
+        fn build(
+            name: &str,
+            categories: &[&str],
+            results: usize,
+            build_error: bool,
+        ) -> EngineHandle {
+            Self::build_arc(name, categories, results, build_error)
         }
 
         fn slow(name: &str, categories: &[&str], results: usize, delay: Duration) -> EngineHandle {
@@ -1247,6 +1266,7 @@ mod orchestration_tests {
                 build_error: false,
                 panic_on_build: false,
                 delay: Some(delay),
+                queries: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -1267,6 +1287,7 @@ mod orchestration_tests {
                 build_error: false,
                 panic_on_build: true,
                 delay: None,
+                queries: std::sync::Mutex::new(Vec::new()),
             })
         }
     }
@@ -1280,9 +1301,10 @@ mod orchestration_tests {
         }
         fn search_offline(
             &self,
-            _query: &Query,
+            query: &Query,
             _pageno: u32,
         ) -> Result<Vec<EngineItem>, EngineError> {
+            self.queries.lock().unwrap().push(query.clone());
             if let Some(delay) = self.delay {
                 std::thread::sleep(delay);
             }
@@ -1299,6 +1321,7 @@ mod orchestration_tests {
                 .collect())
         }
         fn build_request(&self, query: &Query, _pageno: u32) -> Result<EngineRequest, EngineError> {
+            self.queries.lock().unwrap().push(query.clone());
             if self.panic_on_build {
                 panic!("simulated engine bug");
             }
@@ -1352,6 +1375,44 @@ mod orchestration_tests {
 
     fn query(text: &str, registry: &EngineRegistry) -> Query {
         Query::parse(text, registry, &[])
+    }
+
+    #[tokio::test]
+    async fn site_retry_preserves_query_options() {
+        let selected = FakeEngine::build_arc("selected", &["general"], 0, true);
+        let mut searcher = searcher(vec![selected.clone()]);
+        Arc::make_mut(&mut searcher.settings)
+            .search
+            .site_scoped_retry = true;
+        let mut original = query(":ja rust traits", &searcher.registry);
+        original.safesearch = 2;
+        original.time_range = Some(TimeRange::Week);
+        original.locale = "ja-JP".into();
+        let request = SearchRequest::new(original.clone());
+
+        searcher.site_scoped_retry(&request, Vec::new()).await;
+
+        let queries = selected.queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        let retried = &queries[0];
+        assert_eq!(retried.query_text(), "site:doc.rust-lang.org rust traits");
+        assert_eq!(retried.safesearch, original.safesearch);
+        assert_eq!(retried.time_range, original.time_range);
+        assert_eq!(retried.locale, original.locale);
+        assert_eq!(retried.languages, original.languages);
+        assert_eq!(retried.engine_refs, original.engine_refs);
+    }
+
+    #[tokio::test]
+    async fn site_retry_does_not_expand_explicit_source_queries() {
+        let selected = FakeEngine::build_arc("selected", &["general"], 0, true);
+        let mut searcher = searcher(vec![selected.clone()]);
+        Arc::make_mut(&mut searcher.settings)
+            .search
+            .site_scoped_retry = true;
+        let request = SearchRequest::new(query("!selected rust traits", &searcher.registry));
+        searcher.site_scoped_retry(&request, Vec::new()).await;
+        assert!(selected.queries.lock().unwrap().is_empty());
     }
 
     #[test]
