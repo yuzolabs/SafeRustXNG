@@ -66,7 +66,7 @@ jobs:
         run: bash tools/smoke_container.sh saferustxng-verify:local "${RELEASE_TAG#v}"
       - name: Log in to GHCR
         if: ${{ !inputs.dry_run }}
-        uses: docker/login-action@v4.7.0
+        uses: docker/login-action@v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
