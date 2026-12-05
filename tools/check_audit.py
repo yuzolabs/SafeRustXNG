@@ -10,14 +10,16 @@ def check(report: dict, baseline: dict, today: date) -> list[str]:
     errors = []
     if report.get('error') or 'vulnerabilities' not in report or 'warnings' not in report:
         return ['audit did not produce a complete report']
-    if today >= date.fromisoformat(baseline['expires']):
+    if baseline['findings'] and today >= date.fromisoformat(baseline['expires']):
         errors.append('known-finding baseline expired; review tracked findings')
     for entry in report['vulnerabilities']['list']:
         errors.append('vulnerability: ' + entry['advisory']['id'])
     known = {(item['id'], item['kind'], item['package'], item['version']) for item in baseline['findings']}
     for kind, entries in report['warnings'].items():
         for entry in entries:
-            finding = (entry['advisory']['id'], kind, entry['package']['name'], entry['package']['version'])
+            advisory = entry.get('advisory') or {}
+            advisory_id = advisory.get('id') or kind
+            finding = (advisory_id, kind, entry['package']['name'], entry['package']['version'])
             print('audit warning:', ' / '.join(finding))
             if finding not in known:
                 errors.append('new warning: ' + ' / '.join(finding))
@@ -34,7 +36,10 @@ def main() -> None:
     errors = check(report, baseline, date.today())
     if errors:
         raise SystemExit('\n'.join(errors))
-    print('No vulnerabilities or new warnings; known findings remain tracked until', baseline['expires'])
+    if baseline['findings']:
+        print('No vulnerabilities or new warnings; known findings remain tracked until', baseline['expires'])
+    else:
+        print('No vulnerabilities or warnings.')
 
 
 if __name__ == '__main__':

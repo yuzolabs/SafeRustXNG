@@ -4,7 +4,7 @@
 
 さらに、自動取得・非公開 API の利用・検索結果の再表示・個人用 reader 以外の RSS 利用が規約で禁止される連携を除去するため、非 HTML の 30 型（既定有効 22・無効 8）を削除しました。Piped / Invidious も、[YouTube API Services Developer Policies](https://developers.google.com/youtube/terms/developer-policies) のスクレイプデータ取得禁止との整合のため削除しています。型・shortcut の一覧と移行時の動作は [CHANGELOG](../CHANGELOG.md#unreleased) を参照してください。Google 検索候補バックエンドも削除しましたが、エンジンの新規追加はありません。残る連携がすべて公式 API であることや規約に適合することを保証するものではありません。
 
-現在は 135 エンジンモジュール / `settings.toml` 153 エントリ（既定有効 76）です。現在の登録は `src/engines/mod.rs`、同梱設定は `settings.toml` を参照してください。以下の数値は削除前の記録であり、現在の対応数やテスト数ではありません。上流との比較は `tools/coverage.py` で再計測できます。
+現在は 138 エンジンモジュール / `settings.toml` 158 エントリ（既定有効 76）です。上流 `v0.40.1` からの選択的取り込みで追加した 5 エントリ（`cinii`、`qiita`、`deepseek`、`wikipedia entities`、`wikipedia any words`）はいずれも既定で `disabled = true` としており、既定有効 76 件の構成を維持しています。現在の登録は `src/engines/mod.rs`、同梱設定は `settings.toml` を参照してください。以下の数値は削除前の記録であり、現在の対応数やテスト数ではありません。上流との比較は `tools/coverage.py` で再計測できます。
 
 ```bash
 python3 tools/coverage.py /path/to/searxng settings.toml
@@ -49,7 +49,8 @@ python3 tools/coverage.py /path/to/searxng settings.toml
 
 上流と同じく、次は認証情報や自前インスタンスの設定が必要なため `disabled = true` にしています。
 
-- API キー: `braveapi`, `kagi`, `exaapi`, `wolframalpha_api`, `springer`, `flickr`, `youtube_api`, `giphy`, `marginalia`, `jina`, `spotify` など
+- API キー: `braveapi`, `kagi`, `exaapi`, `deepseek`, `wolframalpha_api`, `springer`, `flickr`, `youtube_api`, `giphy`, `marginalia`, `jina`, `spotify` など
+- 追加の非 HTML API / コンパニオン（既定無効）: `cinii`, `qiita`, `wikipedia entities`, `wikipedia any words`
 - 自前インスタンス: `discourse`, `torznab`, `yacy`
 - 翻訳系: `deepl`, `libretranslate`, `lingva`, `mozhi`, `translated`
 
@@ -67,7 +68,7 @@ python3 tools/coverage.py /path/to/searxng settings.toml
 | プラグイン 12 種 | 11 移植済み（hostnames / tracker_url_remover / time_zone / calculator / hash / oa_doi / self_info / unit_converter / ahmia_filter / tor_check / infinite_scroll） |
 | アンサーラー | statistics / random / weather |
 | favicons | 実装（`/favicon_proxy`、キャッシュ付き） |
-| i18n | 57 ロケール（`tools/import_translations.py` で生成） |
-| wikidata インフォボックス | `src/wikidata_infobox.rs` |
+| i18n（UI 翻訳） | 未提供。UI は単一テンプレートで、`src/locales.rs` のロケール一覧（110 件）だけを提供する（未使用の翻訳カタログを削除） |
+| wikidata インフォボックス | 未提供（未使用実装を削除。`engines/wikidata.rs` の検索は残る） |
 | valkey / redis キャッシュ | 実装（TTL + LRU のメモリ内キャッシュと Valkey / Redis バックエンドに対応、`src/cache.rs`） |
 | botdetection / limiter.toml | 部分（信頼プロキシ配下の実 IP 解決、CIDR 許可/拒否リスト、スライディング窓 IP 制限、ステートレス HMAC link token 等、`src/web/limiter.rs`） |

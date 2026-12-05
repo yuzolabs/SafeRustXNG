@@ -233,6 +233,166 @@ pub fn encode(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, QUERY_ENCODE_SET).to_string()
 }
 
+/// Words that make a question a question but do not name its topic.
+const QUESTION_WORDS: &[&str] = &[
+    "a", "about", "after", "all", "also", "am", "an", "and", "any", "are", "as", "at", "be",
+    "been", "before", "by", "can", "could", "did", "do", "does", "for", "from", "give", "had",
+    "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "much", "of", "on",
+    "or", "please", "should", "so", "tell", "that", "the", "their", "there", "these", "this",
+    "those", "to", "was", "were", "what", "when", "where", "which", "who", "whom", "whose", "why",
+    "will", "with", "would", "you", "your",
+];
+
+/// The topic words of a long English question, for search APIs that require
+/// every word to match (the MediaWiki family).
+///
+/// Short queries, quoted phrases, operators and non-English text are returned
+/// as typed: dropping words there would change what the user asked for.
+pub fn search_keywords(text: &str) -> String {
+    let text = text.trim();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let plain = text.is_ascii() && !text.contains(['"', ':', '+', '(', ')']);
+    if words.len() < 6 || !plain || words.iter().any(|word| word.starts_with('-')) {
+        return text.to_string();
+    }
+    let kept: Vec<&str> = words
+        .iter()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty())
+        .filter(|word| {
+            let numeric = word.chars().any(|c| c.is_ascii_digit());
+            let capitalised = word.chars().next().is_some_and(char::is_uppercase)
+                && !QUESTION_WORDS.contains(&word.to_lowercase().as_str());
+            numeric || capitalised || !QUESTION_WORDS.contains(&word.to_lowercase().as_str())
+        })
+        .collect();
+    if kept.len() < 2 {
+        return text.to_string();
+    }
+    kept.join(" ")
+}
+
+/// At most `max` topic words of a long English question, for engines that
+/// require every word to match and hold a small index.
+pub fn search_few_words(text: &str, max: usize) -> String {
+    let keywords = search_keywords(text);
+    if keywords == text.trim() {
+        return keywords;
+    }
+    let words: Vec<&str> = keywords.split_whitespace().collect();
+    if words.len() <= max {
+        return keywords;
+    }
+    let rank = |word: &str| -> usize {
+        let named = word.chars().any(|c| c.is_ascii_digit())
+            || word.chars().next().is_some_and(char::is_uppercase);
+        // Lower is better: named words first, then by length.
+        (usize::from(!named) << 8) | (255 - word.chars().count().min(255))
+    };
+    let mut order: Vec<usize> = (0..words.len()).collect();
+    order.sort_by_key(|&index| (rank(words[index]), index));
+    order.truncate(max);
+    order.sort_unstable();
+    order
+        .into_iter()
+        .map(|index| words[index])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The topic words of a long English question joined with `OR`.
+pub fn search_any_words(text: &str) -> Option<String> {
+    let keywords = search_keywords(text);
+    if keywords == text.trim() {
+        return None;
+    }
+    let words: Vec<&str> = keywords
+        .split_whitespace()
+        .filter(|word| word.chars().count() > 2)
+        .collect();
+    if words.len() < 2 {
+        return None;
+    }
+    Some(words.join(" OR "))
+}
+
+/// The named things in a long English question, as a MediaWiki query of
+/// quoted phrases ("Grammy Award" OR "Album of the Year").
+pub fn search_entities(text: &str) -> Option<String> {
+    let text = text.trim();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 6 || !text.is_ascii() || text.contains(['"', ':', '+', '(', ')']) {
+        return None;
+    }
+    let mut runs: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        let named = word
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit())
+            && index > 0
+            && !QUESTION_WORDS.contains(&word.to_lowercase().as_str());
+        if named {
+            current.push(word);
+        } else if !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    let phrases: Vec<String> = runs
+        .into_iter()
+        .filter(|run| run.iter().any(|word| word.chars().any(char::is_alphabetic)))
+        .map(|run| run.join(" "))
+        .filter(|phrase| phrase.len() > 2)
+        .take(3)
+        .map(|phrase| format!("\"{phrase}\""))
+        .collect();
+    if phrases.is_empty() {
+        None
+    } else {
+        Some(phrases.join(" OR "))
+    }
+}
+
+/// Parse the language pair and payload used by SearXNG's online-dictionary
+/// processors (for example `en-de hello` or `english-german hallo`).
+/// Unknown language identifiers and queries without a payload are rejected.
+pub fn online_dictionary_direction(text: &str) -> Option<(String, String, String)> {
+    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^.*?([a-z]+)-([a-z]+) (.+)$").expect("dictionary pattern")
+    });
+    let captures = PATTERN.captures(text)?;
+    let payload = captures[3].trim();
+    if payload.is_empty() {
+        return None;
+    }
+    let from = resolve_locale_id(&captures[1])?;
+    let to = resolve_locale_id(&captures[2])?;
+    Some((from, to, payload.to_string()))
+}
+
+fn resolve_locale_id(value: &str) -> Option<String> {
+    crate::locales::LOCALES
+        .iter()
+        .find(|locale| {
+            if value.len() == 2 {
+                locale
+                    .id
+                    .get(..2)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(value))
+            } else {
+                locale.english.eq_ignore_ascii_case(value)
+                    || locale.native.eq_ignore_ascii_case(value)
+            }
+        })
+        .and_then(|locale| locale.id.get(..2))
+        .map(str::to_lowercase)
+}
+
 /// Encode key/value pairs as a query string.
 pub fn query_string(pairs: &[(&str, String)]) -> String {
     pairs

@@ -5,9 +5,11 @@
 //! response cache.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use reqwest::dns::Resolve;
 use reqwest::header::{HeaderMap, HeaderValue};
 use sha2::{Digest, Sha256};
 use tracing::debug;
@@ -126,15 +128,137 @@ pub struct Network {
     suffix: String,
     retries: u32,
     counter: AtomicUsize,
+    /// Fixed identified User-Agent when `outgoing.identified_ua` is enabled.
+    identified: Option<String>,
+    /// Default minimum pause between two requests to the same host.
+    host_spacing: Duration,
+    /// Per-host spacing overrides (lowercased domain, duration).
+    host_spacing_overrides: Vec<(String, Duration)>,
+    /// Earliest allowed start of the next request per host.
+    host_slots: std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
+    /// Concurrent media reads (`fetch_image`).
+    media_slots: Arc<tokio::sync::Semaphore>,
+    /// Resolver shared by engine clients: configured engine hosts are exempt
+    /// from the global-address rule; every other name is checked once.
+    resolver: Arc<dyn Resolve>,
+    /// Hosts of the enabled engine endpoints (`base_url` and `search_url`).
+    engine_hosts: Arc<std::collections::BTreeSet<String>>,
+}
+
+/// Concurrent media reads allowed in one process.
+const MAX_CONCURRENT_MEDIA: usize = 4;
+
+/// Decoded body bytes accepted from one engine response (8 MiB).
+pub const ENGINE_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Whether two URLs are the same origin (scheme, host, effective port).
+fn is_same_origin(previous: Option<&reqwest::Url>, target: &reqwest::Url) -> bool {
+    previous.is_some_and(|from| {
+        from.scheme() == target.scheme()
+            && from
+                .host_str()
+                .zip(target.host_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            && from.port_or_known_default() == target.port_or_known_default()
+    })
+}
+
+/// Whether an engine redirect may follow from `previous` to `target`.
+///
+/// Same-origin hops are routine canonicalisation and keep a private endpoint
+/// working. Everything else has to be public; a proxy hides the real
+/// destination from the local resolver, and another configured engine is a
+/// trusted destination but never a redirect target.
+fn redirect_allowed(
+    previous: Option<&reqwest::Url>,
+    target: &reqwest::Url,
+    through_proxy: bool,
+    engine_hosts: &std::collections::BTreeSet<String>,
+) -> bool {
+    if is_same_origin(previous, target) {
+        return true;
+    }
+    if through_proxy {
+        return false;
+    }
+    let host = target
+        .host_str()
+        .map(|host| host.trim_end_matches('.').to_ascii_lowercase());
+    if host.is_some_and(|host| engine_hosts.contains(&host)) {
+        return false;
+    }
+    crate::media_fetch::is_public_media_url(target)
+}
+
+/// Hand the shared resolver to reqwest, whose builder wants a sized type.
+struct SharedResolver(Arc<dyn Resolve>);
+
+impl Resolve for SharedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        self.0.resolve(name)
+    }
+}
+
+/// The hosts of the engine endpoints the operator enabled (`base_url` and `search_url`).
+fn configured_engine_hosts(settings: &Settings) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for engine in settings.enabled_engines() {
+        for template in [engine.base_url.as_deref(), engine.search_url.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let expanded = template
+                .replace("{query}", "x")
+                .replace("{pageno}", "1")
+                .replace("{language}", "en")
+                .replace("{locale}", "en")
+                .replace("{time_range}", "")
+                .replace("{safesearch}", "0");
+            let Ok(url) = reqwest::Url::parse(&expanded) else {
+                continue;
+            };
+            if let Some(host) = url.host_str() {
+                let host = host.trim_end_matches('.').to_ascii_lowercase();
+                if !host.is_empty() && !hosts.iter().any(|known| known == &host) {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+/// Validate every engine redirect hop instead of trusting the initial URL only.
+fn engine_redirect_policy(
+    max_redirects: usize,
+    through_proxy: bool,
+    engine_hosts: Arc<std::collections::BTreeSet<String>>,
+) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max_redirects {
+            return attempt.error("too many redirects");
+        }
+        if !redirect_allowed(
+            attempt.previous().last(),
+            attempt.url(),
+            through_proxy,
+            &engine_hosts,
+        ) {
+            return attempt.error("redirect target is not an allowed destination");
+        }
+        attempt.follow()
+    })
 }
 
 /// Build a client from the outgoing settings, optionally through another proxy.
 fn build_client(
     outgoing: &crate::settings::Outgoing,
     extra_proxy: Option<reqwest::Proxy>,
+    redirect: reqwest::redirect::Policy,
+    resolver: Option<Arc<dyn Resolve>>,
 ) -> Result<reqwest::Client, NetworkError> {
     let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(outgoing.max_redirects))
+        .redirect(redirect)
         .timeout(Duration::from_secs_f64(
             outgoing.max_request_timeout.max(1.0),
         ))
@@ -144,15 +268,43 @@ fn build_client(
         .pool_max_idle_per_host(outgoing.pool_maxsize)
         .danger_accept_invalid_certs(!outgoing.verify)
         .user_agent(default_user_agent());
+    if let Some(path) = &outgoing.ca_bundle {
+        let pem = std::fs::read(path).map_err(|error| {
+            NetworkError::Build(format!("cannot read CA bundle {path}: {error}"))
+        })?;
+        let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|error| NetworkError::Build(format!("invalid CA bundle: {error}")))?;
+        if certificates.is_empty() {
+            return Err(NetworkError::Build(
+                "CA bundle contains no certificates".into(),
+            ));
+        }
+        for certificate in certificates {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
+    if let Some(resolver) = resolver {
+        builder = builder.dns_resolver(Arc::new(SharedResolver(resolver)));
+    }
     if !outgoing.enable_http2 {
         builder = builder.http1_only();
     }
     if let Some(proxy) = extra_proxy {
         builder = builder.proxy(proxy);
     } else {
-        for (scheme, proxy) in &outgoing.proxies {
-            let proxy = reqwest::Proxy::all(proxy)
-                .map_err(|error| NetworkError::Build(error.to_string()))?;
+        for (scheme, address) in &outgoing.proxies {
+            let scheme = scheme.trim().to_ascii_lowercase();
+            let proxy = match scheme.as_str() {
+                "all" => reqwest::Proxy::all(address),
+                "http" => reqwest::Proxy::http(address),
+                "https" => reqwest::Proxy::https(address),
+                other => {
+                    return Err(NetworkError::Build(format!(
+                        "unsupported proxy key {other:?}: use all, http or https"
+                    )));
+                }
+            };
+            let proxy = proxy.map_err(|error| NetworkError::Build(error.to_string()))?;
             tracing::debug!(scheme, "configured proxy");
             builder = builder.proxy(proxy);
         }
@@ -160,6 +312,15 @@ fn build_client(
     builder
         .build()
         .map_err(|error| NetworkError::Build(error.to_string()))
+}
+
+/// A non-redirecting client for configured API endpoints (e.g. LLM/embeddings)
+/// honouring outgoing proxy, TLS and CA settings.
+#[allow(dead_code)]
+pub(crate) fn api_client(
+    outgoing: &crate::settings::Outgoing,
+) -> Result<reqwest::Client, NetworkError> {
+    build_client(outgoing, None, reqwest::redirect::Policy::none(), None)
 }
 impl Network {
     #[cfg(test)]
@@ -170,7 +331,16 @@ impl Network {
 
     pub fn from_settings(settings: &Settings) -> Result<Self, NetworkError> {
         let outgoing = &settings.outgoing;
-        let client = build_client(outgoing, None)?;
+        let hosts = configured_engine_hosts(settings);
+        let resolver = crate::media_fetch::validated_resolver(hosts.clone());
+        let engine_hosts = Arc::new(hosts.into_iter().collect::<std::collections::BTreeSet<_>>());
+        let through_proxy = !outgoing.proxies.is_empty();
+        let client = build_client(
+            outgoing,
+            None,
+            engine_redirect_policy(outgoing.max_redirects, through_proxy, engine_hosts.clone()),
+            Some(resolver.clone()),
+        )?;
         let (media_client, media_proxy_blocked) =
             crate::media_fetch::public_media_client(outgoing, &[]).map_err(NetworkError::Build)?;
         Ok(Self {
@@ -183,7 +353,71 @@ impl Network {
             suffix: outgoing.useragent_suffix.clone(),
             retries: outgoing.retries,
             counter: AtomicUsize::new(0),
+            identified: outgoing
+                .identified_ua
+                .then(|| identified_user_agent(&outgoing.contact)),
+            host_spacing: Duration::from_millis(outgoing.host_spacing_ms),
+            host_spacing_overrides: outgoing
+                .host_spacing_overrides
+                .iter()
+                .map(|(domain, millis)| {
+                    (
+                        domain.trim().trim_start_matches('.').to_lowercase(),
+                        Duration::from_millis(*millis),
+                    )
+                })
+                .collect(),
+            host_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
+            media_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MEDIA)),
+            resolver,
+            engine_hosts,
         })
+    }
+
+    /// The pause between two requests to `host`: the most specific override
+    /// (exact host or a parent domain), else the general spacing.
+    fn spacing_for(&self, host: &str) -> Duration {
+        self.host_spacing_overrides
+            .iter()
+            .filter(|(domain, _)| {
+                host == domain
+                    || host
+                        .strip_suffix(domain.as_str())
+                        .is_some_and(|rest| rest.ends_with('.'))
+            })
+            .max_by_key(|(domain, _)| domain.len())
+            .map_or(self.host_spacing, |(_, spacing)| *spacing)
+    }
+
+    /// Reserve this host's next request slot and wait for it within `budget`.
+    async fn wait_for_host_slot(&self, url: &str, budget: Duration) -> Result<(), NetworkError> {
+        if self.host_spacing.is_zero() && self.host_spacing_overrides.is_empty() {
+            return Ok(());
+        }
+        let Some(host) = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_lowercase))
+        else {
+            return Ok(());
+        };
+        let spacing = self.spacing_for(&host);
+        if spacing.is_zero() {
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        let slot = {
+            let Ok(mut slots) = self.host_slots.lock() else {
+                return Ok(());
+            };
+            let next = slots.get(&host).copied().unwrap_or(now).max(now);
+            if next.saturating_duration_since(now) >= budget {
+                return Err(NetworkError::Timeout);
+            }
+            slots.insert(host, next + spacing);
+            next
+        };
+        tokio::time::sleep_until(slot).await;
+        Ok(())
     }
 
     /// The client for one request, honouring a per-engine proxy.
@@ -201,15 +435,24 @@ impl Network {
         }
         let configured =
             reqwest::Proxy::all(proxy).map_err(|error| NetworkError::Build(error.to_string()))?;
-        let client = build_client(&self.outgoing, Some(configured))?;
+        let client = build_client(
+            &self.outgoing,
+            Some(configured),
+            engine_redirect_policy(self.outgoing.max_redirects, true, self.engine_hosts.clone()),
+            Some(self.resolver.clone()),
+        )?;
         if let Ok(mut cache) = self.proxied.lock() {
             cache.insert(proxy.to_string(), client.clone());
         }
         Ok(client)
     }
 
-    /// A different user agent on every call, like upstream's rotation.
+    /// A different user agent on every call, like upstream's rotation, unless
+    /// `outgoing.identified_ua` is enabled.
     pub fn user_agent(&self) -> String {
+        if let Some(identified) = &self.identified {
+            return identified.clone();
+        }
         if self.user_agents.is_empty() {
             return default_user_agent();
         }
@@ -289,41 +532,57 @@ impl Network {
         } else {
             self.client_for(proxy)?
         };
-        let mut headers: Vec<_> = request
-            .headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_bytes()))
-            .collect();
-        headers.sort_by_key(|(name, _)| *name);
-        let identity = serde_json::to_vec(&(
-            request.method,
-            &request.url,
-            headers,
-            &request.cookies,
-            &request.form,
-            &request.json,
-            proxy.map(str::trim),
-        ))
-        .map_err(|error| NetworkError::Build(error.to_string()))?;
-        let cache_key = format!("{:x}", Sha256::digest(identity));
-        if let Some(cache) = cache {
-            if let Some(cached) = tokio::time::timeout_at(deadline, cache.get(&cache_key))
-                .await
-                .map_err(|_| NetworkError::Timeout)?
-            {
-                validate_machine_content_type(
-                    cached.headers.get("content-type").map(String::as_str),
-                )?;
-                debug!(url = %request.url, "cache hit");
-                return Ok(EngineResponse {
-                    status: cached.status,
-                    final_url: cached.final_url,
-                    headers: cached.headers,
-                    body: cached.body.as_ref().clone(),
-                });
-            }
-        }
+        let cache_key = cache
+            .map(|_| request_cache_key(&request, proxy))
+            .transpose()?;
+        // The fast path needs no request lock. On a miss, only one caller for
+        // this cache and full request identity contacts the origin at a time.
+        let (_request_guard, mut stale) =
+            if let (Some(cache), Some(key)) = (cache, cache_key.as_deref()) {
+                if let Some(cached) = tokio::time::timeout_at(deadline, cache.get(key))
+                    .await
+                    .map_err(|_| NetworkError::Timeout)?
+                {
+                    debug!(url = %request.url, "cache hit");
+                    return cached_response(cached);
+                }
+                let guard = tokio::time::timeout_at(deadline, cache.request_lock(key).lock_owned())
+                    .await
+                    .map_err(|_| NetworkError::Timeout)?;
+                // A previous caller may have populated the cache while we waited.
+                if let Some(cached) = tokio::time::timeout_at(deadline, cache.get(key))
+                    .await
+                    .map_err(|_| NetworkError::Timeout)?
+                {
+                    debug!(url = %request.url, "cache hit");
+                    return cached_response(cached);
+                }
+                // An expired entry is still stored: its validators let the
+                // origin answer 304 instead of resending the whole body.
+                let stale = tokio::time::timeout_at(deadline, cache.get_with_stale(key))
+                    .await
+                    .map_err(|_| NetworkError::Timeout)?;
+                (Some(guard), stale)
+            } else {
+                (None, None)
+            };
+        // Only GET requests are revalidated; POST results are refetched.
+        let mut revalidation = if request.method == Method::Get {
+            stale.as_ref().and_then(Revalidation::from_stale)
+        } else {
+            None
+        };
 
+        let _media_slot = if max_bytes.is_some() {
+            let permit =
+                tokio::time::timeout_at(deadline, self.media_slots.clone().acquire_owned())
+                    .await
+                    .map_err(|_| NetworkError::Timeout)?
+                    .map_err(|_| NetworkError::Build("media limiter closed".into()))?;
+            Some(permit)
+        } else {
+            None
+        };
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -331,10 +590,26 @@ impl Network {
             if remaining.is_zero() {
                 return Err(NetworkError::Timeout);
             }
-            let outcome = self
-                .send(client.clone(), &request, remaining, max_bytes)
-                .await
-                .and_then(|response| {
+            if max_bytes.is_none() {
+                self.wait_for_host_slot(&request.url, remaining).await?;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(NetworkError::Timeout);
+            }
+            let outcome = match tokio::time::timeout_at(
+                deadline,
+                self.send(
+                    client.clone(),
+                    &request,
+                    remaining,
+                    max_bytes,
+                    revalidation.as_ref(),
+                ),
+            )
+            .await
+            {
+                Ok(outcome) => outcome.and_then(|response| {
                     if response.status >= 400 {
                         Err(NetworkError::Status {
                             status: response.status,
@@ -347,21 +622,50 @@ impl Network {
                     } else {
                         Ok(response)
                     }
-                });
+                }),
+                Err(_) => return Err(NetworkError::Timeout),
+            };
             match outcome {
                 Ok(response) => {
-                    if let Some(cache) = cache {
+                    if response.status == 304 && revalidation.is_some() {
+                        // The origin confirms the stale body is unchanged:
+                        // validate the stored content-type, extend its TTL,
+                        // and reuse it without downloading a body.
+                        if let Some(stale) = stale.take() {
+                            if stale.final_url != response.final_url {
+                                revalidation = None;
+                                continue;
+                            }
+                            let reused = cached_response(stale)?;
+                            if let (Some(cache), Some(key)) = (cache, cache_key.as_deref()) {
+                                if tokio::time::timeout_at(deadline, cache.refresh(key))
+                                    .await
+                                    .is_err()
+                                {
+                                    debug!(url = %request.url, "cache refresh timed out");
+                                }
+                            }
+                            debug!(url = %request.url, "304 not modified, reusing cached response");
+                            return Ok(reused);
+                        }
+                    }
+                    if let (Some(cache), Some(key)) = (cache, cache_key.as_deref()) {
                         if response.status == 200
                             && !response.body.is_empty()
                             && tokio::time::timeout_at(
                                 deadline,
                                 cache.set(
-                                    &cache_key,
+                                    key,
                                     CachedResponse {
                                         status: response.status,
                                         final_url: response.final_url.clone(),
                                         headers: response.headers.clone(),
                                         body: std::sync::Arc::new(response.body.clone()),
+                                        etag: validator(&response.headers, "etag"),
+                                        last_modified: validator(
+                                            &response.headers,
+                                            "last-modified",
+                                        ),
                                     },
                                 ),
                             )
@@ -378,15 +682,19 @@ impl Network {
                     if matches!(error, NetworkError::Timeout) {
                         return Err(error);
                     }
-                    let backoff = if matches!(error, NetworkError::Status { status: 429, .. }) {
-                        Duration::from_millis(700)
-                    } else {
-                        Duration::from_millis(250 * attempt as u64)
+                    let backoff = match &error {
+                        NetworkError::Status {
+                            status: 429,
+                            response,
+                            ..
+                        } => parse_retry_after(&response.headers)
+                            .unwrap_or(Duration::from_millis(700)),
+                        _ => Duration::from_millis(250 * attempt as u64),
                     };
                     if tokio::time::Instant::now() + backoff >= deadline {
                         return Err(error);
                     }
-                    debug!(url = %request.url, %error, "retrying request");
+                    debug!(url = %request.url, %error, ?backoff, "retrying request");
                     tokio::time::sleep(backoff).await;
                 }
                 Err(error) => return Err(error),
@@ -400,6 +708,7 @@ impl Network {
         request: &EngineRequest,
         timeout: Duration,
         max_bytes: Option<usize>,
+        revalidation: Option<&Revalidation>,
     ) -> Result<EngineResponse, NetworkError> {
         let method = match request.method {
             Method::Get => reqwest::Method::GET,
@@ -442,6 +751,19 @@ impl Network {
             }
         }
 
+        if let Some(revalidation) = revalidation {
+            if let Some(etag) = &revalidation.etag {
+                if let Ok(value) = HeaderValue::from_str(etag) {
+                    headers.insert(reqwest::header::IF_NONE_MATCH, value);
+                }
+            }
+            if let Some(last_modified) = &revalidation.last_modified {
+                if let Ok(value) = HeaderValue::from_str(last_modified) {
+                    headers.insert(reqwest::header::IF_MODIFIED_SINCE, value);
+                }
+            }
+        }
+
         let mut builder = client.request(method, &request.url).headers(headers);
         if let Some(json) = &request.json {
             builder = builder.json(json);
@@ -457,12 +779,6 @@ impl Network {
                     NetworkError::Transport(error.to_string())
                 }
             })?;
-            let content_type_validation = validate_machine_content_type(
-                response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
-            );
             let status = response.status().as_u16();
             let final_url = response.url().to_string();
             let mut headers = BTreeMap::new();
@@ -471,6 +787,20 @@ impl Network {
                     headers.insert(name.as_str().to_lowercase(), value.to_string());
                 }
             }
+            if status == 304 {
+                return Ok(EngineResponse {
+                    status,
+                    final_url,
+                    headers,
+                    body: Vec::new(),
+                });
+            }
+            let content_type_validation = validate_machine_content_type(
+                response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+            );
             if let Err(error) = content_type_validation {
                 // Preserve HTTP failure classification without consuming a rejected body.
                 if status >= 400 {
@@ -487,26 +817,18 @@ impl Network {
                 }
                 return Err(error);
             }
-            let body = if let Some(limit) = max_bytes {
-                let mut body = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|error| NetworkError::Transport(error.to_string()))?
-                {
-                    if chunk.len() > limit - body.len() {
-                        return Err(NetworkError::TooLarge(limit));
-                    }
-                    body.extend_from_slice(&chunk);
+            let limit = max_bytes.unwrap_or(ENGINE_MAX_BODY_BYTES);
+            let mut body = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| NetworkError::Transport(error.to_string()))?
+            {
+                if chunk.len() > limit - body.len() {
+                    return Err(NetworkError::TooLarge(limit));
                 }
-                body
-            } else {
-                response
-                    .bytes()
-                    .await
-                    .map_err(|error| NetworkError::Transport(error.to_string()))?
-                    .to_vec()
-            };
+                body.extend_from_slice(&chunk);
+            }
             Ok(EngineResponse {
                 status,
                 final_url,
@@ -522,6 +844,82 @@ impl Network {
     }
 }
 
+fn cached_response(cached: CachedResponse) -> Result<EngineResponse, NetworkError> {
+    validate_machine_content_type(cached.headers.get("content-type").map(String::as_str))?;
+    Ok(EngineResponse {
+        status: cached.status,
+        final_url: cached.final_url,
+        headers: cached.headers,
+        body: cached.body.as_ref().clone(),
+    })
+}
+
+/// Validators from a stale cache entry, sent as conditional GET headers.
+struct Revalidation {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl Revalidation {
+    fn from_stale(stale: &CachedResponse) -> Option<Self> {
+        let etag = stale.etag.clone().filter(|value| !value.is_empty());
+        let last_modified = stale
+            .last_modified
+            .clone()
+            .filter(|value| !value.is_empty());
+        if etag.is_none() && last_modified.is_none() {
+            None
+        } else {
+            Some(Self {
+                etag,
+                last_modified,
+            })
+        }
+    }
+}
+
+/// A cache validator from a response header, when present and non-empty.
+fn validator(headers: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// Parse `Retry-After` (RFC 9110 §10.2.3) delay-seconds, capped at 60s.
+/// HTTP-date values return `None` so callers fall back to the 700ms pause.
+fn parse_retry_after(headers: &BTreeMap<String, String>) -> Option<Duration> {
+    let value = headers.get("retry-after")?.trim();
+    let secs: u64 = value.parse().ok()?;
+    Some(Duration::from_secs(secs.min(60)))
+}
+
+fn request_cache_key(request: &EngineRequest, proxy: Option<&str>) -> Result<String, NetworkError> {
+    let mut headers: Vec<_> = request
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    headers.sort_by_key(|(name, _)| *name);
+    let identity = serde_json::to_vec(&(
+        request.method,
+        &request.url,
+        headers,
+        &request.cookies,
+        &request.form,
+        &request.json,
+        proxy.map(str::trim),
+    ))
+    .map_err(|error| NetworkError::Build(error.to_string()))?;
+    use std::fmt::Write;
+    let mut key = String::with_capacity(64);
+    for byte in Sha256::digest(identity) {
+        write!(&mut key, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(key)
+}
+
 fn is_retryable(error: &NetworkError) -> bool {
     match error {
         NetworkError::Transport(_) => true,
@@ -531,6 +929,18 @@ fn is_retryable(error: &NetworkError) -> bool {
         NetworkError::Build(_)
         | NetworkError::TooLarge(_)
         | NetworkError::UnsupportedContentType(_) => false,
+    }
+}
+
+/// Fixed identifiable User-Agent for SafeRustXNG when `outgoing.identified_ua` is enabled.
+pub fn identified_user_agent(contact: &str) -> String {
+    let base = format!(
+        "saferustxng/{} (+https://github.com/yuzolabs/SafeRustXNG",
+        env!("CARGO_PKG_VERSION")
+    );
+    match contact.trim() {
+        "" => format!("{base})"),
+        contact => format!("{base}; {contact})"),
     }
 }
 
@@ -718,6 +1128,13 @@ mod tests {
             suffix: String::new(),
             retries: 0,
             counter: AtomicUsize::new(0),
+            identified: None,
+            host_spacing: Duration::ZERO,
+            host_spacing_overrides: Vec::new(),
+            host_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
+            media_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MEDIA)),
+            resolver: crate::media_fetch::validated_resolver(Vec::new()),
+            engine_hosts: Arc::new(std::collections::BTreeSet::new()),
         };
         let first = network.user_agent();
         let second = network.user_agent();
@@ -939,5 +1356,796 @@ mod tests {
         assert_eq!(classify_status(403, "denied"), FailureKind::AccessDenied);
         assert_eq!(classify_status(429, ""), FailureKind::TooManyRequests);
         assert_eq!(classify_status(500, ""), FailureKind::Http);
+    }
+
+    #[test]
+    fn engine_redirects_may_not_leave_for_a_private_destination() {
+        let engine = reqwest::Url::parse("https://engine.example/search?q=x").unwrap();
+        for (target, expected) in [
+            ("https://engine.example/search?q=y", true),
+            ("https://engine.example:443/other", true),
+            ("https://cdn.example/answer.json", true),
+            ("http://engine.example/other", true),
+            ("https://engine.example:8443/other", true),
+            ("https://127.0.0.1/secret", false),
+            ("https://169.254.169.254/latest/meta-data/", false),
+            ("http://10.1.2.3/admin", false),
+            ("http://localhost:8080/", false),
+            ("http://[::1]/", false),
+            ("file:///etc/passwd", false),
+        ] {
+            let target = reqwest::Url::parse(target).unwrap();
+            assert_eq!(
+                allowed_by_default(Some(&engine), &target),
+                expected,
+                "{target}"
+            );
+        }
+        let private = reqwest::Url::parse("http://127.0.0.1:8080/api").unwrap();
+        assert!(allowed_by_default(
+            Some(&private),
+            &reqwest::Url::parse("http://127.0.0.1:8080/api/v2").unwrap()
+        ));
+        assert!(!allowed_by_default(
+            Some(&private),
+            &reqwest::Url::parse("http://127.0.0.1:9090/admin").unwrap()
+        ));
+    }
+
+    #[test]
+    fn only_enabled_engine_hosts_are_exempt() {
+        let mut settings = crate::settings::Settings::defaults();
+        let mut primary =
+            crate::settings::EngineConfig::new("self hosted", "json_engine", "sh", &["general"]);
+        primary.base_url = Some("https://Search.Internal./api".into());
+        let mut templated =
+            crate::settings::EngineConfig::new("templated", "json_engine", "tp", &["general"]);
+        templated.search_url = Some("http://engine.lan:8080/search?q={query}&p={pageno}".into());
+        let mut disabled =
+            crate::settings::EngineConfig::new("disabled", "json_engine", "dis", &["general"]);
+        disabled.base_url = Some("http://off.internal/".into());
+        disabled.disabled = Some(true);
+        settings.engines = vec![primary, templated, disabled];
+
+        let hosts = configured_engine_hosts(&settings);
+        assert!(hosts.contains(&"search.internal".to_string()), "{hosts:?}");
+        assert!(hosts.contains(&"engine.lan".to_string()), "{hosts:?}");
+        assert!(
+            !hosts.contains(&"off.internal".to_string()),
+            "disabled engines are not exempt: {hosts:?}"
+        );
+    }
+
+    #[test]
+    fn redirects_crossing_origins_are_restricted() {
+        use std::collections::BTreeSet;
+        let engine = reqwest::Url::parse("https://engine.example/search").unwrap();
+        let same = reqwest::Url::parse("https://engine.example/next").unwrap();
+        let public = reqwest::Url::parse("https://other.example/next").unwrap();
+        let trusted = reqwest::Url::parse("http://engine.lan/search").unwrap();
+        let mut hosts = BTreeSet::new();
+        hosts.insert("engine.lan".to_string());
+
+        assert!(redirect_allowed(Some(&engine), &same, false, &hosts));
+        assert!(redirect_allowed(Some(&engine), &public, false, &hosts));
+        assert!(
+            !redirect_allowed(Some(&engine), &public, true, &hosts),
+            "a proxy hides the destination from the resolver"
+        );
+        assert!(
+            !redirect_allowed(Some(&engine), &trusted, false, &hosts),
+            "another configured engine is not a redirect target"
+        );
+    }
+
+    fn allowed_by_default(previous: Option<&reqwest::Url>, target: &reqwest::Url) -> bool {
+        redirect_allowed(previous, target, false, &std::collections::BTreeSet::new())
+    }
+
+    #[tokio::test]
+    async fn media_fetches_release_their_slot() {
+        let network = Network::from_settings(&crate::settings::Settings::defaults()).unwrap();
+        assert_eq!(
+            network.media_slots.available_permits(),
+            MAX_CONCURRENT_MEDIA,
+            "the media budget must start full"
+        );
+        for _ in 0..(MAX_CONCURRENT_MEDIA + 2) {
+            let request = EngineRequest::get("https://media.invalid/x.png");
+            let outcome = network
+                .fetch_image(request, Duration::from_millis(50), 1024)
+                .await;
+            assert!(outcome.is_err(), "an unresolvable host cannot succeed");
+            assert_eq!(
+                network.media_slots.available_permits(),
+                MAX_CONCURRENT_MEDIA,
+                "a failed media read must not leak its slot"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn media_reads_are_bounded_by_the_slot_count() {
+        let network = Network::from_settings(&crate::settings::Settings::defaults()).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_MEDIA {
+            held.push(
+                network
+                    .media_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("the budget starts full"),
+            );
+        }
+        assert!(
+            network.media_slots.clone().try_acquire_owned().is_err(),
+            "the budget must not grow past MAX_CONCURRENT_MEDIA"
+        );
+    }
+
+    #[test]
+    fn proxy_keys_select_the_scheme_they_name() {
+        let mut outgoing = crate::settings::Outgoing::default();
+        outgoing
+            .proxies
+            .insert("https".into(), "socks5h://127.0.0.1:9050".into());
+        assert!(
+            build_client(&outgoing, None, reqwest::redirect::Policy::none(), None).is_ok(),
+            "an https-only route must build"
+        );
+
+        outgoing.proxies.clear();
+        outgoing
+            .proxies
+            .insert("fpt".into(), "socks5h://127.0.0.1:9050".into());
+        let error = match build_client(&outgoing, None, reqwest::redirect::Policy::none(), None) {
+            Ok(_) => panic!("an unknown proxy key is a configuration error"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("unsupported proxy key"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn identified_user_agent_uses_saferustxng_branding() {
+        assert_eq!(
+            identified_user_agent(""),
+            format!(
+                "saferustxng/{} (+https://github.com/yuzolabs/SafeRustXNG)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        assert!(identified_user_agent("ops@example.test").ends_with("; ops@example.test)"));
+    }
+
+    #[test]
+    fn invalid_ca_bundle_fails_instead_of_disabling_verification() {
+        let mut outgoing = crate::settings::Outgoing::default();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"not a certificate").unwrap();
+        outgoing.ca_bundle = Some(file.path().to_string_lossy().into_owned());
+        assert!(build_client(&outgoing, None, reqwest::redirect::Policy::none(), None).is_err());
+        outgoing.ca_bundle = Some("/nonexistent/saferustxng-ca.pem".into());
+        assert!(build_client(&outgoing, None, reqwest::redirect::Policy::none(), None).is_err());
+        assert!(outgoing.verify);
+    }
+
+    #[tokio::test]
+    async fn engine_redirects_to_private_targets_are_refused() {
+        use axum::Router;
+        use axum::response::Redirect;
+
+        let app =
+            Router::new().fallback(|| async { Redirect::temporary("http://10.255.255.1/secret") });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let refused = network
+            .fetch(
+                EngineRequest::get(format!("http://{addr}/search")),
+                Duration::from_secs(5),
+                None,
+                None,
+            )
+            .await;
+        server.abort();
+        let message = match refused {
+            Err(NetworkError::Transport(message)) => message,
+            other => panic!("the redirect has to be refused: {other:?}"),
+        };
+        assert!(message.contains("redirect"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn engine_bodies_are_cut_at_the_engine_limit() {
+        use axum::Router;
+
+        let app = Router::new().fallback(|| async { "A".repeat(ENGINE_MAX_BODY_BYTES + 1) });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let result = network
+            .fetch(
+                EngineRequest::get(format!("http://{addr}/search")),
+                Duration::from_secs(10),
+                None,
+                None,
+            )
+            .await;
+        server.abort();
+        assert!(
+            matches!(result, Err(NetworkError::TooLarge(ENGINE_MAX_BODY_BYTES))),
+            "{result:?}"
+        );
+    }
+
+    /// (If-None-Match, If-Modified-Since) as seen by a test origin.
+    type ConditionalHeaders = (Option<String>, Option<String>);
+
+    /// Conditional request headers observed by a test origin.
+    #[derive(Clone, Default)]
+    struct Observed(std::sync::Arc<std::sync::Mutex<Vec<ConditionalHeaders>>>);
+
+    impl Observed {
+        fn record(&self, headers: &HeaderMap) {
+            let value = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string)
+            };
+            self.0
+                .lock()
+                .unwrap()
+                .push((value("if-none-match"), value("if-modified-since")));
+        }
+
+        fn at(&self, index: usize) -> ConditionalHeaders {
+            self.0.lock().unwrap()[index].clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_redirect_target_is_refetched_without_stale_validators() {
+        use axum::extract::Path;
+        use axum::response::{IntoResponse, Redirect};
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+
+        let redirects = Arc::new(AtomicUsize::new(0));
+        let counter = redirects.clone();
+        let observed = Observed::default();
+        let seen = observed.clone();
+        let app = Router::new()
+            .route(
+                "/feed",
+                get(move || {
+                    let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move { Redirect::temporary(if first { "/old" } else { "/new" }) }
+                }),
+            )
+            .route(
+                "/{version}",
+                get(move |Path(version): Path<String>, headers: HeaderMap| {
+                    seen.record(&headers);
+                    async move {
+                        if headers.contains_key("if-none-match")
+                            || headers.contains_key("if-modified-since")
+                        {
+                            axum::http::StatusCode::NOT_MODIFIED.into_response()
+                        } else {
+                            (
+                                [
+                                    ("etag", "\"shared\""),
+                                    ("last-modified", "Thu, 01 Jan 2026 00:00:00 GMT"),
+                                ],
+                                version,
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{base}/feed");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut settings = Settings::defaults();
+        settings.outgoing.retries = 0;
+        let network = Network::from_settings(&settings).unwrap();
+        let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
+        let fetch = || {
+            network.fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+        };
+
+        let first = fetch().await.unwrap();
+        assert_eq!(first.text(), "old");
+        assert_eq!(first.final_url, format!("{base}/old"));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let second = fetch().await.unwrap();
+        assert_eq!(second.text(), "new");
+        assert_eq!(second.final_url, format!("{base}/new"));
+        assert_eq!(observed.at(0), (None, None));
+        assert_eq!(
+            observed.at(1),
+            (
+                Some("\"shared\"".into()),
+                Some("Thu, 01 Jan 2026 00:00:00 GMT".into())
+            )
+        );
+        assert_eq!(observed.at(2), (None, None));
+        assert_eq!(fetch().await.unwrap().text(), "new");
+        assert_eq!(redirects.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn not_modified_reuses_the_stale_body_and_extends_the_ttl() {
+        use axum::response::IntoResponse;
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = Observed::default();
+        let counter = Arc::clone(&hits);
+        let seen = observed.clone();
+        let app = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let counter = Arc::clone(&counter);
+                let seen = seen.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    seen.record(&headers);
+                    if headers.contains_key("if-none-match") {
+                        axum::http::StatusCode::NOT_MODIFIED.into_response()
+                    } else {
+                        (
+                            [
+                                (axum::http::header::ETAG, "\"v1\""),
+                                (
+                                    axum::http::header::LAST_MODIFIED,
+                                    "Thu, 01 Jan 2026 00:00:00 GMT",
+                                ),
+                            ],
+                            "content-v1",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
+
+        let first = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.text(), "content-v1");
+        assert_eq!(observed.at(0), (None, None));
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let second = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.text(), "content-v1");
+        assert_eq!(
+            observed.at(1),
+            (
+                Some("\"v1\"".into()),
+                Some("Thu, 01 Jan 2026 00:00:00 GMT".into())
+            )
+        );
+
+        let third = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(third.text(), "content-v1");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn entries_without_validators_are_refetched_in_full() {
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = Observed::default();
+        let counter = Arc::clone(&hits);
+        let seen = observed.clone();
+        let app = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let counter = Arc::clone(&counter);
+                let seen = seen.clone();
+                async move {
+                    let hit = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    seen.record(&headers);
+                    format!("content-v{hit}")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
+
+        let first = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.text(), "content-v1");
+        assert_eq!(observed.at(0), (None, None));
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let second = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.text(), "content-v2");
+        assert_eq!(observed.at(1), (None, None));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn last_modified_alone_sends_if_modified_since() {
+        use axum::response::IntoResponse;
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = Observed::default();
+        let counter = Arc::clone(&hits);
+        let seen = observed.clone();
+        let app = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let counter = Arc::clone(&counter);
+                let seen = seen.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    seen.record(&headers);
+                    if headers.contains_key("if-modified-since") {
+                        axum::http::StatusCode::NOT_MODIFIED.into_response()
+                    } else {
+                        (
+                            [(
+                                axum::http::header::LAST_MODIFIED,
+                                "Thu, 01 Jan 2026 00:00:00 GMT",
+                            )],
+                            "content-v1",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
+
+        let first = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.text(), "content-v1");
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let second = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.text(), "content-v1");
+        assert_eq!(
+            observed.at(1),
+            (None, Some("Thu, 01 Jan 2026 00:00:00 GMT".into()))
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn both_validators_are_sent_and_new_content_replaces_the_cache() {
+        use axum::response::IntoResponse;
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = Observed::default();
+        let counter = Arc::clone(&hits);
+        let seen = observed.clone();
+        let app = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let counter = Arc::clone(&counter);
+                let seen = seen.clone();
+                async move {
+                    let hit = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    seen.record(&headers);
+                    let if_none_match = headers.get("if-none-match").and_then(|v| v.to_str().ok());
+                    if if_none_match == Some("\"v2\"") {
+                        axum::http::StatusCode::NOT_MODIFIED.into_response()
+                    } else if hit == 1 {
+                        (
+                            [
+                                (axum::http::header::ETAG, "\"v1\""),
+                                (
+                                    axum::http::header::LAST_MODIFIED,
+                                    "Thu, 01 Jan 2026 00:00:00 GMT",
+                                ),
+                            ],
+                            "content-v1",
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            [
+                                (axum::http::header::ETAG, "\"v2\""),
+                                (
+                                    axum::http::header::LAST_MODIFIED,
+                                    "Fri, 02 Jan 2026 00:00:00 GMT",
+                                ),
+                            ],
+                            "content-v2",
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
+
+        let first = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.text(), "content-v1");
+        assert_eq!(observed.at(0), (None, None));
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let second = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.text(), "content-v2");
+        assert_eq!(
+            observed.at(1),
+            (
+                Some("\"v1\"".into()),
+                Some("Thu, 01 Jan 2026 00:00:00 GMT".into())
+            )
+        );
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let third = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(third.text(), "content-v2");
+        assert_eq!(
+            observed.at(2),
+            (
+                Some("\"v2\"".into()),
+                Some("Fri, 02 Jan 2026 00:00:00 GMT".into())
+            )
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_fully_cleared_cache_fetches_without_conditional_headers() {
+        use axum::response::IntoResponse;
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = Observed::default();
+        let counter = Arc::clone(&hits);
+        let seen = observed.clone();
+        let app = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let counter = Arc::clone(&counter);
+                let seen = seen.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    seen.record(&headers);
+                    ([(axum::http::header::ETAG, "\"v1\"")], "content-v1").into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let cache = Cache::memory(Duration::from_millis(250), 8 * 1024 * 1024);
+
+        let first = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.text(), "content-v1");
+        assert_eq!(observed.at(0), (None, None));
+
+        cache.clear().await;
+        let second = network
+            .fetch(
+                EngineRequest::get(&url),
+                Duration::from_secs(2),
+                Some(&cache),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.text(), "content-v1");
+        assert_eq!(observed.at(1), (None, None));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[test]
+    fn retry_after_seconds_is_honoured() {
+        let mut headers = BTreeMap::new();
+        headers.insert("retry-after".to_string(), "3".to_string());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn retry_after_is_capped_at_a_minute() {
+        let mut headers = BTreeMap::new();
+        headers.insert("retry-after".to_string(), "86400".to_string());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn retry_after_http_date_falls_back() {
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "retry-after".to_string(),
+            "Wed, 21 Oct 2026 07:28:00 GMT".to_string(),
+        );
+        assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[test]
+    fn retry_after_missing_is_none() {
+        assert_eq!(parse_retry_after(&BTreeMap::new()), None);
+        let mut headers = BTreeMap::new();
+        headers.insert("retry-after".to_string(), "".to_string());
+        assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_request_retries_once() {
+        use axum::response::IntoResponse;
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [
+                                (axum::http::header::CONTENT_TYPE, "text/html"),
+                                (axum::http::header::RETRY_AFTER, "0"),
+                            ],
+                            "<html>rate limited</html>",
+                        )
+                            .into_response()
+                    } else {
+                        "ok".into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let network = Network::from_settings(&Settings::defaults()).unwrap();
+        let response = network
+            .fetch(
+                EngineRequest::get(format!("http://{addr}/")),
+                Duration::from_secs(5),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        server.abort();
     }
 }

@@ -12,6 +12,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::AppState;
+use super::limiter::ClientAddr;
 use crate::engine::EngineRequest;
 
 /// Maximum size of a proxied image (8 MiB, like upstream's `image_proxy_max_size`).
@@ -87,8 +88,18 @@ pub fn is_public_url(url: &str) -> bool {
 pub async fn handler(
     State(state): State<AppState>,
     Query(params): Query<ImageProxyParams>,
+    peer: ClientAddr,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    if let Some(response) = super::handlers::limiter_response(
+        &state,
+        "plain",
+        // The image proxy is not a JSON API: count it like an HTML page so
+        // it does not spend the API bucket (upstream counts non-html only).
+        state.limiter.check(peer.0, &headers, "html"),
+    ) {
+        return response;
+    }
     let settings = state.settings();
     if !settings.server.image_proxy {
         return (
@@ -107,13 +118,7 @@ pub async fn handler(
         return (StatusCode::FORBIDDEN, "the URL is not a public http(s) URL").into_response();
     }
 
-    let mut request = EngineRequest::get(params.url.clone()).header("Accept", "image/*");
-    if let Some(referer) = headers
-        .get(header::REFERER)
-        .and_then(|value| value.to_str().ok())
-    {
-        request = request.header("Referer", referer);
-    }
+    let request = EngineRequest::get(params.url.clone()).header("Accept", "image/*");
     let response = match state
         .searcher
         .network
@@ -234,5 +239,67 @@ mod tests {
         );
         assert!(url.starts_with("http://localhost:8888/image_proxy?url="));
         assert!(url.contains("&h="));
+    }
+
+    #[tokio::test]
+    async fn the_client_referer_is_not_forwarded_upstream() {
+        use std::sync::{Arc, Mutex};
+
+        use tower::ServiceExt as _;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let upstream = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let recorded = recorded.clone();
+            async move {
+                recorded.lock().unwrap().push(headers);
+                ([(header::CONTENT_TYPE, "image/png")], b"png".to_vec())
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let mut settings = crate::settings::Settings::defaults();
+        settings.search.local_index_path.clear();
+        settings.engines.clear();
+        settings.server.image_proxy = true;
+        settings.server.secret_key = "image-test".into();
+        let client = crate::media_fetch::public_media_client(
+            &settings.outgoing,
+            &[("images.example".into(), address)],
+        )
+        .unwrap()
+        .0;
+        let mut searcher = crate::aggregator::Searcher::new(settings).unwrap();
+        searcher.network = Arc::new(
+            crate::network::Network::from_settings(&searcher.settings)
+                .unwrap()
+                .with_test_media_client(client),
+        );
+        let state = AppState::new(searcher);
+
+        let url = format!("http://images.example:{}/image.png", address.port());
+        let uri = proxied_url("", "image-test", &url);
+        let response = crate::web::router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .header(header::REFERER, "https://search.example/search?q=secret")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 1, "the upstream image was fetched once");
+        assert!(
+            captured[0].get(header::REFERER).is_none(),
+            "client Referer leaked upstream: {:?}",
+            captured[0]
+        );
+        drop(captured);
+        server.abort();
     }
 }

@@ -17,6 +17,7 @@ pub mod cachy_os;
 pub mod ccc_media;
 pub mod chatnoir;
 pub mod chinaso;
+pub mod cinii;
 pub mod cloudflareai;
 pub mod core;
 pub mod crates;
@@ -24,6 +25,7 @@ pub mod crossref;
 pub mod currency_convert;
 pub mod dailymotion;
 pub mod deepl;
+pub mod deepseek;
 pub mod deezer;
 pub mod devicons;
 pub mod discourse;
@@ -100,6 +102,7 @@ pub mod podchaser;
 pub mod postgresql;
 pub mod public_domain_image_archive;
 pub mod pubmed;
+pub mod qiita;
 pub mod r360search_videos;
 pub mod radio_browser;
 pub mod recoll;
@@ -152,6 +155,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
     let handle: EngineHandle = match config.engine.as_str() {
         "arxiv" => arxiv::Arxiv::from_config(config)?,
         "crates" => crates::Crates::from_config(config)?,
+        "cinii" => cinii::Cinii::from_config(config)?,
         "crossref" => crossref::Crossref::from_config(config)?,
         "dailymotion" => dailymotion::Dailymotion::from_config(config)?,
         "deezer" => deezer::Deezer::from_config(config)?,
@@ -169,6 +173,8 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "wikicommons" => wikicommons::Wikicommons::from_config(config)?,
         "wikidata" => wikidata::Wikidata::from_config(config)?,
         "wikipedia" => wikipedia::Wikipedia::from_config(config)?,
+        "wikipedia_entities" => wikipedia::Wikipedia::entities_from_config(config)?,
+        "wikipedia_any" => wikipedia::Wikipedia::any_words_from_config(config)?,
         "json_engine" => json_engine::JsonEngine::from_config(config)?,
         "mediawiki" => mediawiki::MediaWiki::from_config(config)?,
         "apple_app_store" => apple_app_store::AppleAppStore::from_config(config)?,
@@ -215,6 +221,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "iconify" => iconify::Iconify::from_config(config)?,
         "jisho" => jisho::Jisho::from_config(config)?,
         "pubmed" => pubmed::PubMed::from_config(config)?,
+        "qiita" => qiita::Qiita::from_config(config)?,
         "repology" => repology::Repology::from_config(config)?,
         "wolframalpha_api" => wolframalpha_api::WolframAlphaApi::from_config(config)?,
         "currency_convert" => currency_convert::CurrencyConvert::from_config(config)?,
@@ -260,6 +267,7 @@ pub fn build(config: &EngineConfig) -> Result<EngineHandle, String> {
         "lucide" => lucide::Lucide::from_config(config)?,
         "tineye" => tineye::Tineye::from_config(config)?,
         "deepl" => deepl::Deepl::from_config(config)?,
+        "deepseek" => deepseek::DeepSeek::from_config(config)?,
         "material_icons" => material_icons::MaterialIcons::from_config(config)?,
         "searchzee" => searchzee::SearchZee::from_config(config)?,
         "seekninja" => seekninja::SeekNinja::from_config(config)?,

@@ -3,12 +3,13 @@
 //! Talks the RESP protocol directly, so no client dependency is needed.
 //! Upstream is an offline engine: it looks keys up in a Valkey/Redis instance.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::cache::{MAX_REPLY_DEPTH, bounded_resp_length};
 use crate::engine::{
     Engine, EngineDefaults, EngineError, EngineItem, EngineMeta, EngineRequest, EngineResponse,
 };
@@ -17,6 +18,9 @@ use crate::results::Template;
 use crate::settings::EngineConfig;
 
 // engine-id: valkey_server
+
+/// Upper bound on SCAN/HSCAN pages followed in one search.
+const SCAN_PAGE_BUDGET: usize = 32;
 
 const DEFAULTS: EngineDefaults = EngineDefaults {
     categories: &["general"],
@@ -96,48 +100,66 @@ impl ValkeyServer {
         query: &str,
     ) -> Result<Vec<BTreeMap<String, String>>, EngineError> {
         let pattern = format!("*{query}*");
-        let reply = connection.command(&["SCAN", "0", "MATCH", &pattern, "COUNT", "100"])?;
-        let Reply::Array(items) = reply else {
-            return Ok(Vec::new());
-        };
-        let Some(Reply::Array(key_list)) = items.get(1) else {
-            return Ok(Vec::new());
-        };
         let mut rows = Vec::new();
-        for key in key_list {
-            let Reply::Bulk(Some(key)) = key else {
-                continue;
+        let mut seen = HashSet::new();
+        let mut cursor = "0".to_string();
+        let mut complete = false;
+        for _ in 0..SCAN_PAGE_BUDGET {
+            let reply =
+                connection.command(&["SCAN", &cursor, "MATCH", &pattern, "COUNT", "100"])?;
+            let Some((next, keys)) = cursor_page(reply) else {
+                break;
             };
-            let kind = match connection.command(&["TYPE", key])? {
-                Reply::Simple(value) | Reply::Bulk(Some(value)) => value,
-                _ => continue,
-            };
-            let mut map = BTreeMap::new();
-            match kind.as_str() {
-                "hash" => {
-                    if let Reply::Array(pairs) = connection.command(&["HGETALL", key])? {
-                        for chunk in pairs.chunks(2) {
-                            if let [Reply::Bulk(Some(name)), Reply::Bulk(Some(value))] = chunk {
-                                map.insert(name.clone(), value.clone());
+            for key in keys {
+                let Reply::Bulk(Some(key)) = key else {
+                    continue;
+                };
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                let kind = match connection.command(&["TYPE", &key])? {
+                    Reply::Simple(value) | Reply::Bulk(Some(value)) => value,
+                    _ => continue,
+                };
+                let mut map = BTreeMap::new();
+                match kind.as_str() {
+                    "hash" => {
+                        if let Reply::Array(pairs) = connection.command(&["HGETALL", &key])? {
+                            for chunk in pairs.chunks(2) {
+                                if let [Reply::Bulk(Some(name)), Reply::Bulk(Some(value))] = chunk {
+                                    map.insert(name.clone(), value.clone());
+                                }
                             }
                         }
                     }
-                }
-                "list" => {
-                    if let Reply::Array(items) = connection.command(&["LRANGE", key, "0", "-1"])? {
-                        for (index, item) in items.iter().enumerate() {
-                            if let Reply::Bulk(Some(value)) = item {
-                                map.insert(index.to_string(), value.clone());
+                    "list" => {
+                        if let Reply::Array(items) =
+                            connection.command(&["LRANGE", &key, "0", "-1"])?
+                        {
+                            for (index, item) in items.iter().enumerate() {
+                                if let Reply::Bulk(Some(value)) = item {
+                                    map.insert(index.to_string(), value.clone());
+                                }
                             }
                         }
                     }
+                    _ => continue,
                 }
-                _ => continue,
+                if !map.is_empty() {
+                    map.insert("valkey_key".to_string(), key.clone());
+                    rows.push(map);
+                }
             }
-            if !map.is_empty() {
-                map.insert("valkey_key".to_string(), key.clone());
-                rows.push(map);
+            if next == "0" {
+                complete = true;
+                break;
             }
+            cursor = next;
+        }
+        if !complete {
+            return Err(EngineError::Message(format!(
+                "valkey: SCAN stopped after {SCAN_PAGE_BUDGET} pages before cursor 0"
+            )));
         }
         Ok(rows)
     }
@@ -190,18 +212,34 @@ impl Engine for ValkeyServer {
         if rows.is_empty() {
             if let Some((set, rest)) = text.split_once(' ') {
                 let pattern = format!("*{rest}*");
-                if let Reply::Array(entries) =
-                    connection.command(&["HSCAN", set, "0", "MATCH", &pattern])?
-                {
-                    if let Some(Reply::Array(pairs)) = entries.get(1) {
-                        for chunk in pairs.chunks(2) {
-                            if let [Reply::Bulk(Some(name)), Reply::Bulk(Some(value))] = chunk {
-                                let mut map = BTreeMap::new();
-                                map.insert(name.clone(), value.clone());
-                                rows.push(map);
+                let mut seen = HashSet::new();
+                let mut cursor = "0".to_string();
+                let mut complete = false;
+                for _ in 0..SCAN_PAGE_BUDGET {
+                    let reply = connection.command(&["HSCAN", set, &cursor, "MATCH", &pattern])?;
+                    let Some((next, pairs)) = cursor_page(reply) else {
+                        break;
+                    };
+                    for chunk in pairs.chunks(2) {
+                        if let [Reply::Bulk(Some(name)), Reply::Bulk(Some(value))] = chunk {
+                            if !seen.insert(name.clone()) {
+                                continue;
                             }
+                            let mut map = BTreeMap::new();
+                            map.insert(name.clone(), value.clone());
+                            rows.push(map);
                         }
                     }
+                    if next == "0" {
+                        complete = true;
+                        break;
+                    }
+                    cursor = next;
+                }
+                if !complete {
+                    return Err(EngineError::Message(format!(
+                        "valkey: HSCAN stopped after {SCAN_PAGE_BUDGET} pages before cursor 0"
+                    )));
                 }
             }
         }
@@ -227,6 +265,24 @@ fn rows_to_items(rows: Vec<BTreeMap<String, String>>) -> Vec<EngineItem> {
             builder.build()
         })
         .collect()
+}
+
+/// Split one SCAN/HSCAN reply into its next cursor and the returned elements.
+fn cursor_page(reply: Reply) -> Option<(String, Vec<Reply>)> {
+    let Reply::Array(mut items) = reply else {
+        return None;
+    };
+    if items.len() != 2 {
+        return None;
+    }
+    let Reply::Array(elements) = items.pop()? else {
+        return None;
+    };
+    let cursor = match items.pop()? {
+        Reply::Bulk(Some(cursor)) | Reply::Simple(cursor) => cursor,
+        _ => return None,
+    };
+    Some((cursor, elements))
 }
 
 /// One RESP reply.
@@ -269,7 +325,7 @@ impl Connection {
         }
         let mut request = format!("*{}\r\n", args.len());
         for argument in args {
-            request.push_str(&format!("${}$\r\n{}\r\n", argument.len(), argument));
+            request.push_str(&format!("${}\r\n{}\r\n", argument.len(), argument));
         }
         self.writer
             .write_all(request.as_bytes())
@@ -279,35 +335,69 @@ impl Connection {
     }
 
     fn read_reply(&mut self) -> Result<Reply, EngineError> {
+        let mut budget = crate::cache::MAX_REPLY_TOTAL;
+        self.read_reply_bounded(0, &mut budget)
+    }
+
+    fn charge_reply(budget: &mut usize, cost: usize) -> Result<(), EngineError> {
+        *budget = budget.checked_sub(cost).ok_or_else(|| {
+            EngineError::Message(format!(
+                "valkey: reply larger than {} bytes",
+                crate::cache::MAX_REPLY_TOTAL
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn read_reply_bounded(
+        &mut self,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<Reply, EngineError> {
+        if depth > MAX_REPLY_DEPTH {
+            return Err(EngineError::Message(format!(
+                "valkey: reply nested deeper than {MAX_REPLY_DEPTH}"
+            )));
+        }
         let mut line = String::new();
-        self.reader.read_line(&mut line).map_err(Self::io_error)?;
+        std::io::Read::take(&mut self.reader, crate::cache::MAX_LINE_LENGTH as u64)
+            .read_line(&mut line)
+            .map_err(Self::io_error)?;
         if line.is_empty() {
             return Err(EngineError::Message("valkey: connection closed".into()));
         }
-        let marker = line.chars().next().unwrap_or(' ');
-        let rest = line[1..].trim_end().to_string();
+        if !line.ends_with('\n') {
+            return Err(EngineError::Message(format!(
+                "valkey: header line longer than {}",
+                crate::cache::MAX_LINE_LENGTH
+            )));
+        }
+        Self::charge_reply(budget, line.len())?;
+        let mut chars = line.chars();
+        let marker = chars.next().unwrap_or(' ');
+        let rest = chars.as_str().trim_end().to_string();
         Ok(match marker {
             '+' => Reply::Simple(rest),
             '-' => return Err(EngineError::Message(format!("valkey: {rest}"))),
             ':' => Reply::Integer(rest.parse().unwrap_or(0)),
-            '$' => {
-                let length: i64 = rest.parse().unwrap_or(-1);
-                if length < 0 {
-                    Reply::Nil
-                } else {
-                    let mut buffer = vec![0u8; length as usize + 2];
+            '$' => match resp_bulk_length(&rest)? {
+                None => Reply::Nil,
+                Some(length) => {
+                    Self::charge_reply(budget, length)?;
+                    let mut buffer = vec![0u8; length + 2];
                     self.reader
                         .read_exact(&mut buffer)
                         .map_err(Self::io_error)?;
-                    buffer.truncate(length as usize);
+                    buffer.truncate(length);
                     Reply::Bulk(Some(String::from_utf8_lossy(&buffer).to_string()))
                 }
-            }
+            },
             '*' => {
-                let count: i64 = rest.parse().unwrap_or(0);
+                let count = resp_element_count(&rest)?;
+                Self::charge_reply(budget, count)?;
                 let mut items = Vec::new();
-                for _ in 0..count.max(0) {
-                    items.push(self.read_reply()?);
+                for _ in 0..count {
+                    items.push(self.read_reply_bounded(depth + 1, budget)?);
                 }
                 Reply::Array(items)
             }
@@ -316,9 +406,285 @@ impl Connection {
     }
 }
 
+fn resp_bulk_length(header: &str) -> Result<Option<usize>, EngineError> {
+    if header.starts_with('-') {
+        return Ok(None);
+    }
+    bounded_resp_length(header, crate::cache::MAX_BULK_LENGTH)
+        .map(Some)
+        .map_err(|error| EngineError::Message(format!("valkey: {error}")))
+}
+
+fn resp_element_count(header: &str) -> Result<usize, EngineError> {
+    if header.starts_with('-') {
+        return Ok(0);
+    }
+    bounded_resp_length(header, crate::cache::MAX_BULK_LENGTH / 3)
+        .map_err(|error| EngineError::Message(format!("valkey: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+    use std::thread;
+
+    fn stub(replies: Vec<&'static str>) -> (u16, Arc<Mutex<Vec<String>>>) {
+        stub_delayed(replies, Duration::ZERO)
+    }
+
+    fn stub_delayed(replies: Vec<&'static str>, delay: Duration) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("local addr").port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut writer = stream;
+            for reply in replies {
+                let Some(request) = read_request(&mut reader) else {
+                    break;
+                };
+                recorded.lock().expect("lock").push(request);
+                thread::sleep(delay);
+                if writer.write_all(reply.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+        });
+        (port, requests)
+    }
+
+    fn read_request(reader: &mut impl BufRead) -> Option<String> {
+        let mut request = String::new();
+        let count = resp_line(reader, &mut request)?;
+        let count: usize = count.trim_start_matches('*').parse().ok()?;
+        for _ in 0..count {
+            let header = resp_line(reader, &mut request)?;
+            let digits: String = header
+                .trim_start_matches('$')
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            let length: usize = digits.parse().ok()?;
+            let mut payload = vec![0u8; length + 2];
+            reader.read_exact(&mut payload).ok()?;
+            request.push_str(&String::from_utf8_lossy(&payload));
+        }
+        Some(request)
+    }
+
+    fn resp_line(reader: &mut impl BufRead, request: &mut String) -> Option<String> {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        request.push_str(&line);
+        Some(line.trim_end().to_string())
+    }
+
+    fn engine_at(port: u16, password: &str, exact_match_only: bool) -> Arc<ValkeyServer> {
+        engine_at_with_timeout(port, password, exact_match_only, DEFAULTS.timeout)
+    }
+
+    fn engine_at_with_timeout(
+        port: u16,
+        password: &str,
+        exact_match_only: bool,
+        timeout: f64,
+    ) -> Arc<ValkeyServer> {
+        let mut config = EngineConfig::new("valkey", "valkey_server", "", &["general"]);
+        config.timeout = Some(timeout);
+        config
+            .extra
+            .insert("host".into(), toml::Value::String("127.0.0.1".into()));
+        config
+            .extra
+            .insert("port".into(), toml::Value::Integer(i64::from(port)));
+        config
+            .extra
+            .insert("password".into(), toml::Value::String(password.into()));
+        config.extra.insert(
+            "exact_match_only".into(),
+            toml::Value::Boolean(exact_match_only),
+        );
+        ValkeyServer::from_config(&config).expect("engine")
+    }
+
+    fn parsed(query: &str) -> Query {
+        Query::parse(query, &crate::engine::EngineRegistry::default(), &[])
+    }
+
+    #[test]
+    fn a_multibyte_reply_marker_does_not_panic() {
+        let (port, _requests) = stub(vec!["\u{05e0}\n"]);
+        let engine = engine_at(port, "", true);
+        let items = engine.search_offline(&parsed("user1"), 1).expect("search");
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn an_oversized_bulk_length_fails_without_allocating() {
+        let (port, _requests) = stub(vec!["$999999999999\r\n"]);
+        let engine = engine_at(port, "", true);
+        let error = engine
+            .search_offline(&parsed("user1"), 1)
+            .expect_err("oversized bulk length must fail");
+        assert!(
+            error.to_string().contains("exceeds the"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_deeply_nested_reply_fails_the_search() {
+        let mut nested = String::new();
+        for _ in 0..MAX_REPLY_DEPTH + 2 {
+            nested.push_str("*1\r\n");
+        }
+        let (port, _requests) = stub(vec![Box::leak(nested.into_boxed_str())]);
+        let engine = engine_at(port, "", true);
+        let error = engine
+            .search_offline(&parsed("user1"), 1)
+            .expect_err("nesting must be bounded");
+        assert!(
+            error.to_string().contains("nested deeper"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn auth_and_hgetall_send_valid_resp_bulk_headers() {
+        let (port, requests) = stub(vec!["+OK\r\n", "*2\r\n$4\r\nname\r\n$3\r\nAda\r\n"]);
+        let engine = engine_at(port, "hunter2", true);
+        let items = engine.search_offline(&parsed("user1"), 1).expect("search");
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            *requests.lock().expect("lock"),
+            vec![
+                "*2\r\n$4\r\nAUTH\r\n$7\r\nhunter2\r\n".to_string(),
+                "*2\r\n$7\r\nHGETALL\r\n$5\r\nuser1\r\n".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_follows_the_cursor_to_zero() {
+        let (port, requests) = stub(vec![
+            "*2\r\n$1\r\n7\r\n*1\r\n$6\r\nuser:1\r\n",
+            "+hash\r\n",
+            "*4\r\n$4\r\nname\r\n$3\r\nAda\r\n$4\r\ncity\r\n$6\r\nLondon\r\n",
+            "*2\r\n$1\r\n0\r\n*1\r\n$6\r\nuser:2\r\n",
+            "+string\r\n",
+        ]);
+        let engine = engine_at(port, "", false);
+        let items = engine.search_offline(&parsed("user1"), 1).expect("search");
+        assert_eq!(items.len(), 1);
+        let requests = requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 5, "one SCAN per page then TYPE per key");
+        assert!(requests[0].starts_with("*6\r\n$4\r\nSCAN\r\n$1\r\n0\r\n"));
+        assert!(requests[3].starts_with("*6\r\n$4\r\nSCAN\r\n$1\r\n7\r\n"));
+    }
+
+    #[test]
+    fn hscan_follows_the_cursor_to_zero() {
+        let (port, requests) = stub(vec![
+            "*0\r\n",
+            "*2\r\n$1\r\n3\r\n*2\r\n$4\r\nname\r\n$3\r\nAda\r\n",
+            "*2\r\n$1\r\n0\r\n*2\r\n$4\r\ncity\r\n$6\r\nLondon\r\n",
+        ]);
+        let engine = engine_at(port, "", true);
+        let items = engine
+            .search_offline(&parsed("people ada"), 1)
+            .expect("search");
+        assert_eq!(items.len(), 2);
+        let requests = requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[test]
+    fn scan_stops_after_the_page_budget() {
+        let mut replies = vec!["*2\r\n$1\r\n1\r\n*1\r\n$6\r\nuser:1\r\n", "+string\r\n"];
+        replies.extend(std::iter::repeat_n(
+            "*2\r\n$1\r\n1\r\n*1\r\n$6\r\nuser:1\r\n",
+            SCAN_PAGE_BUDGET - 1,
+        ));
+        let (port, requests) = stub(replies);
+        let engine = engine_at(port, "", false);
+        let error = engine
+            .search_offline(&parsed("user1"), 1)
+            .expect_err("the budget must fail the search");
+        assert!(error.to_string().contains("SCAN stopped after"), "{error}");
+        let requests = requests.lock().expect("lock").clone();
+        let scans = requests
+            .iter()
+            .filter(|request| request.contains("SCAN"))
+            .count();
+        assert_eq!(scans, SCAN_PAGE_BUDGET);
+    }
+
+    #[test]
+    fn hscan_stops_after_the_page_budget() {
+        let mut replies = vec!["*0\r\n"];
+        replies.extend(std::iter::repeat_n(
+            "*2\r\n$1\r\n1\r\n*2\r\n$4\r\nname\r\n$3\r\nAda\r\n",
+            SCAN_PAGE_BUDGET,
+        ));
+        let (port, requests) = stub(replies);
+        let engine = engine_at(port, "", true);
+        let error = engine
+            .search_offline(&parsed("people ada"), 1)
+            .expect_err("the budget must fail the search");
+        assert!(error.to_string().contains("HSCAN stopped after"), "{error}");
+        let requests = requests.lock().expect("lock").clone();
+        let scans = requests
+            .iter()
+            .filter(|request| request.contains("HSCAN"))
+            .count();
+        assert_eq!(scans, SCAN_PAGE_BUDGET);
+    }
+
+    #[test]
+    fn scan_returns_a_key_once_across_pages() {
+        let (port, requests) = stub(vec![
+            "*2\r\n$1\r\n1\r\n*2\r\n$6\r\nuser:1\r\n$6\r\nuser:1\r\n",
+            "+hash\r\n",
+            "*4\r\n$4\r\nname\r\n$3\r\nAda\r\n$4\r\ncity\r\n$6\r\nLondon\r\n",
+            "*2\r\n$1\r\n0\r\n*0\r\n",
+        ]);
+        let engine = engine_at(port, "", false);
+        let items = engine.search_offline(&parsed("user1"), 1).expect("search");
+        assert_eq!(items.len(), 1);
+        let requests = requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 4, "the duplicate key is not typed again");
+    }
+
+    #[test]
+    fn search_stops_at_the_connection_deadline() {
+        let mut replies = Vec::new();
+        for _ in 0..SCAN_PAGE_BUDGET {
+            replies.push("*2\r\n$1\r\n1\r\n*1\r\n$6\r\nuser:1\r\n");
+            replies.push("+string\r\n");
+        }
+        let (port, requests) = stub_delayed(replies, Duration::from_millis(120));
+        let engine = engine_at_with_timeout(port, "", false, 0.2);
+        let error = engine
+            .search_offline(&parsed("user1"), 1)
+            .expect_err("the deadline must stop the search");
+        assert!(error.to_string().contains("deadline"), "{error}");
+        let scans = requests
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|request| request.contains("SCAN"))
+            .count();
+        assert!(scans < SCAN_PAGE_BUDGET, "scans: {scans}");
+    }
 
     #[test]
     fn expired_search_deadline_rejects_commands_before_writing() {

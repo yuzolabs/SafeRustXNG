@@ -2,6 +2,10 @@
 # Everything here can be overridden by a user file passed with `--config` or
 # `SEARXNG_SETTINGS_PATH`. See README.md and docs/PORTING.md.
 
+# 上部タブに出すカテゴリ。スカラー文字列（"general"）でも配列でもよい。
+# テーブル見出し（[general] など）より前のトップレベルに置くこと。
+categories_as_tabs = ["general", "images", "videos", "news", "map", "music", "it", "science", "files", "social media"]
+
 [general]
 debug = false
 instance_name = "SafeRustXNG"
@@ -15,6 +19,9 @@ port = 29483
 # 一時的なバックグラウンドプロセスが残り続けるのを防ぐ用途。
 # 環境変数 SAFERUSTXNG_IDLE_TIMEOUT でも指定できる。
 idle_timeout = 0
+# SIGTERM / Ctrl-C のあと、実行中リクエストを待つ最大秒数（既定 10）。
+# 期限を超えたら残りを打ち切ってプロセスを終了する。
+shutdown_grace = 10
 # Empty or the legacy sample key generates a random key at startup. Set your
 # own shared secret for stable signatures across restarts or multiple workers.
 secret_key = ""
@@ -52,11 +59,29 @@ formats = ["html", "csv", "json", "rss"]
 strategy = "parallel"
 staged_tier = 8
 staged_min_results = 10
+# parallel 検索で、結果が目標数に達したあと次の応答を待つ猶予（秒）。
+# 応答しないエンジンが検索全体を timeout_limit まで引き延ばすのを防ぐ。
+# 0 で従来どおり全エンジンの完了を待つ。
+early_stop_grace = 0.75
 # URL/タイトルにクエリ語が含まれる結果をどれだけ押し上げるか（0=上流の位置融合のみ）。
 relevance_weight = 4.0
+# 複数の検索元が同じ URL を返したときの加点の強さ（0 で無効）。
+# 一致した検索元の数 n に対し (n-1)/n を掛けて足す。SafeRustXNG の既定は 0.0。
+consensus_weight = 0.0
+# タイトルとスニペットがクエリ語をどれだけ含むかの加点の強さ（0 で無効）。
+# SafeRustXNG の既定は 0.0。
+text_match_weight = 0.0
+# AMP・モバイル版・印刷版の URL と、同一ホスト・同一タイトルで本文が
+# ほぼ同じ結果を 1 件に統合する。SafeRustXNG の既定は false。
+dedup_fuzzy = false
 
 # クエリがサイト名を指すとき、そのサイト内検索（site: 付き）を二段目として実行する。
 site_scoped_retry = false
+# Wikipedia の上位記事に対して Wikidata Query Service へ公式サイト（P856 等）を
+# 問い合わせて結果に加える。追加の発信先が増えるため SafeRustXNG の既定は false。
+official_sites = false
+official_sites_weight = 1.0
+official_sites_wait_ms = 400
 
 # 意味（埋め込み）リランキング。
 # OpenAI 互換の embeddings エンドポイントを指す（tools/embed_server.py または外部の embeddings API）。
@@ -70,6 +95,39 @@ embedding_weight = 2.5
 authority_weight = 8.0
 # 何件の上位結果を埋め込みで並べ替えるか
 embedding_topk = 25
+
+# 休止時間の初期値（秒）。CAPTCHA やアクセス拒否などの hard block は、
+# 同じエンジンで繰り返すと 1 時間 → 6 時間 → 24 時間 → 7 日 と延びる
+# （上限 7 日、成功するとリセット）。ここに書いた値は最初の休止だけを上書きする。
+# 429 は短い 300 秒から始まり、繰り返すと同じくバックオフする。
+[search.suspended_times]
+SearxEngineAccessDenied = 3600
+SearxEngineCaptcha = 3600
+SearxEngineTooManyRequests = 300
+# 連続 2 回タイムアウトしたエンジンを休ませる秒数。既定 0（無効）。
+# 遅いエンジンは early_stop_grace で打ち切るため、休止は必須ではない。
+SearxEngineTimeout = 0
+cf_SearxEngineCaptcha = 3600
+cf_SearxEngineAccessDenied = 3600
+recaptcha_SearxEngineCaptcha = 3600
+
+# --- サーキットブレーカー（統計レイヤ）---
+# 401/403/429/CAPTCHA は suspended_times で即休止する。こちらは
+# タイムアウト・解析失敗・HTTP エラーのように「時々失敗する」エンジンを、
+# 直近の結果から外す。開いた回路は open_seconds 後に半開になり、1 回だけ
+# 試す。その試行が成功すれば閉じ、失敗すれば待ち時間を倍にして開き直す
+# （上限 max_open_seconds）。403 などの hard block はこの窓には数えない。
+[search.circuit]
+enabled = true
+# 直近何回の結果を窓として見るか
+window = 20
+# 窓の失敗率がこの値以上で開く（0 < failure_ratio <= 1）
+failure_ratio = 0.6
+# これだけ結果が貯まるまでは失敗率を判断しない（window 以下）
+minimum_samples = 10
+# 最初に開く秒数。半開の試行に失敗するたびに倍になる
+open_seconds = 30
+max_open_seconds = 600
 
 [ui]
 default_theme = "simple"
@@ -88,12 +146,13 @@ pool_connections = 100
 pool_maxsize = 20
 enable_http2 = true
 verify = true
+# ca_bundle = "/etc/ssl/certs/custom-ca.pem"
 retries = 1
 max_redirects = 20
 keepalive_expiry = 5.0
 using_tor_proxy = false
 
-# 上流へ出るときの全体プロキシ（設定したプロキシ URL は reqwest::Proxy::all として全スキームの通信に適用される）。
+# 上流へ出るときの全体プロキシ（all / http / https のスキームごとに登録する。未知のキーは起動エラー）。
 # 削除されたエンジンをプロキシ設定で有効化することはできない。
 # エンジン個別のプロキシは各 [[engines]] の proxy で指定できる。
 # [outgoing.proxies]
@@ -121,12 +180,12 @@ model = "gpt-4o-mini"
 max_queries = 5
 max_sources = 10
 timeout = 60
+deadline = 120
+max_concurrency = 2
 
 [plugins]
 enabled = []
 disabled = []
-
-categories_as_tabs = ["general", "images", "videos", "news", "map", "music", "it", "science", "files", "social media"]
 
 # ---------------------------------------------------------------------------
 # Engines
@@ -145,6 +204,22 @@ categories = ["general"]
 name = "wikipedia"
 engine = "wikipedia"
 shortcut = "wp"
+categories = ["general"]
+
+# Companion to "wikipedia": searches the named entities of a long question.
+[[engines]]
+name = "wikipedia entities"
+engine = "wikipedia_entities"
+disabled = true
+shortcut = "wpe"
+categories = ["general"]
+
+# Companion to "wikipedia": any of the topic words of a long question, best match first.
+[[engines]]
+name = "wikipedia any words"
+engine = "wikipedia_any"
+disabled = true
+shortcut = "wpa"
 categories = ["general"]
 
 [[engines]]
@@ -200,6 +275,13 @@ categories = ["science", "scientific publications"]
 name = "crossref"
 engine = "crossref"
 shortcut = "cr"
+categories = ["science", "scientific publications"]
+
+[[engines]]
+name = "cinii"
+engine = "cinii"
+disabled = true
+shortcut = "ci"
 categories = ["science", "scientific publications"]
 
 [[engines]]
@@ -267,7 +349,7 @@ search_type = "text"
 name = "crowdview"
 engine = "json_engine"
 shortcut = "cv"
-categories = ["g", "e", "n", "e", "r", "a", "l"]
+categories = ["general"]
 paging = false
 search_url = "https://crowdview-next-js.onrender.com/api/search-v3?query={query}"
 results_query = "results"
@@ -280,7 +362,7 @@ title_html_to_text = true
 name = "encyclosearch"
 engine = "json_engine"
 shortcut = "es"
-categories = ["g", "e", "n", "e", "r", "a", "l"]
+categories = ["general"]
 paging = true
 search_url = "https://encyclosearch.org/encyclosphere/search?q={query}&page={pageno}&resultsPerPage=15"
 results_query = "Results"
@@ -310,7 +392,10 @@ engine = "json_engine"
 shortcut = "mdn"
 categories = ["it"]
 paging = true
-search_url = "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}"
+language_support = true
+send_page_num_on_first_page = true
+language_map = { en = "en-US" }
+search_url = "https://developer.mozilla.org/api/v1/search?q={query}&page={pageno}&locale={language}"
 results_query = "documents"
 url_query = "mdn_url"
 title_query = "title"
@@ -320,7 +405,7 @@ url_prefix = "https://developer.mozilla.org"
 name = "mankier"
 engine = "json_engine"
 shortcut = "man"
-categories = ["i", "t"]
+categories = ["it"]
 search_url = "https://www.mankier.com/api/v2/mans/?q={query}"
 results_query = "results"
 url_query = "url"
@@ -330,7 +415,7 @@ content_query = "description"
 name = "openairedatasets"
 engine = "json_engine"
 shortcut = "oad"
-categories = ["s", "c", "i", "e", "n", "c", "e"]
+categories = ["science"]
 paging = true
 timeout = 5.0
 search_url = "https://api.openaire.eu/search/datasets?format=json&page={pageno}&size=10&title={query}"
@@ -343,7 +428,7 @@ content_html_to_text = true
 name = "openairepublications"
 engine = "json_engine"
 shortcut = "oap"
-categories = ["s", "c", "i", "e", "n", "c", "e"]
+categories = ["science"]
 paging = true
 timeout = 5.0
 search_url = "https://api.openaire.eu/search/publications?format=json&page={pageno}&size=10&title={query}"
@@ -359,6 +444,7 @@ shortcut = "pack"
 categories = ["it", "packages"]
 paging = true
 timeout = 5.0
+send_page_num_on_first_page = true
 search_url = "https://packagist.org/search.json?q={query}&page={pageno}"
 results_query = "results"
 url_query = "url"
@@ -753,6 +839,16 @@ categories = ["science", "scientific publications"]
 paging = true
 
 [[engines]]
+name = "qiita"
+engine = "qiita"
+disabled = true
+shortcut = "qi"
+categories = ["it"]
+paging = true
+# Unauthenticated requests are limited to 60/hour; set api_key (a personal
+# access token) to raise the limit to 1,000/hour.
+
+[[engines]]
 name = "repology"
 engine = "repology"
 shortcut = "rep"
@@ -1137,6 +1233,18 @@ engine = "exaapi"
 shortcut = "exa"
 categories = ["general", "web"]
 disabled = true  # unverified; remove when confirmed working
+
+# DeepSeek Search API. Needs api_key here or DEEPSEEK_API_KEY. Billed per
+# successful request; see https://api-docs.deepseek.com/guides/search
+[[engines]]
+name = "deepseek"
+engine = "deepseek"
+shortcut = "ds"
+categories = ["general", "web"]
+disabled = true
+api_key = ""
+# count = 10            # 1-50
+# need_content = false  # true also returns the full page text
 
 [[engines]]
 name = "freesound"

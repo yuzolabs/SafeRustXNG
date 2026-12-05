@@ -4,8 +4,8 @@
 //! `cache.max_bytes` (default 8 MB); the cache is a bounded LRU with a TTL.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,10 @@ pub struct CachedResponse {
     pub final_url: String,
     pub headers: std::collections::BTreeMap<String, String>,
     pub body: std::sync::Arc<Vec<u8>>,
+    /// `ETag` validator from the origin, kept for conditional revalidation.
+    pub etag: Option<String>,
+    /// `Last-Modified` validator from the origin, kept for revalidation.
+    pub last_modified: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,25 +84,40 @@ impl ResponseCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Return a fresh entry. An expired entry counts as a miss but stays
+    /// stored so `get_with_stale` can revalidate it with the origin.
     pub fn get(&self, key: &str) -> Option<CachedResponse> {
-        let mut inner = self.lock();
-        let expired = inner
-            .entries
-            .get(key)
-            .map(|entry| entry.stored.elapsed() > self.ttl)
-            .unwrap_or(false);
-        if expired {
-            self.remove_locked(&mut inner, key);
-            self.miss.fetch_add(1, Ordering::Relaxed);
-            return None;
+        let inner = self.lock();
+        match inner.entries.get(key) {
+            Some(entry) if entry.stored.elapsed() <= self.ttl => {
+                self.hit.fetch_add(1, Ordering::Relaxed);
+                Some(entry.response.clone())
+            }
+            _ => {
+                self.miss.fetch_add(1, Ordering::Relaxed);
+                None
+            }
         }
-        if let Some(entry) = inner.entries.get(key) {
-            let response = entry.response.clone();
-            self.hit.fetch_add(1, Ordering::Relaxed);
-            Some(response)
-        } else {
-            self.miss.fetch_add(1, Ordering::Relaxed);
-            None
+    }
+
+    /// Return the entry even when its TTL elapsed, for conditional
+    /// revalidation. Counters stay untouched; callers decide how a stale
+    /// lookup is counted.
+    pub fn get_with_stale(&self, key: &str) -> Option<CachedResponse> {
+        let inner = self.lock();
+        inner.entries.get(key).map(|entry| entry.response.clone())
+    }
+
+    /// Extend the TTL of an existing entry after a 304 revalidation.
+    /// Returns whether the entry was still stored.
+    pub fn refresh(&self, key: &str) -> bool {
+        let mut inner = self.lock();
+        match inner.entries.get_mut(key) {
+            Some(entry) => {
+                entry.stored = Instant::now();
+                true
+            }
+            None => false,
         }
     }
 
@@ -173,6 +192,8 @@ mod tests {
             final_url: "https://example.com/".into(),
             headers: Default::default(),
             body: std::sync::Arc::new(body.as_bytes().to_vec()),
+            etag: None,
+            last_modified: None,
         }
     }
 
@@ -215,6 +236,27 @@ mod tests {
         cache.set("key", response(&"x".repeat(100)));
         assert!(cache.get("key").is_none());
     }
+
+    #[test]
+    fn expired_entries_are_kept_for_revalidation() {
+        let cache = ResponseCache::new(Duration::from_millis(0), 1024);
+        cache.set("key", response("x"));
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(cache.get("key").is_none());
+        let stale = cache.get_with_stale("key").expect("stale entry");
+        assert_eq!(stale.body.as_slice(), b"x");
+    }
+
+    #[test]
+    fn refresh_extends_the_ttl_of_an_entry() {
+        let cache = ResponseCache::new(Duration::from_millis(200), 1024);
+        cache.set("key", response("x"));
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(cache.get("key").is_none());
+        assert!(cache.refresh("key"));
+        assert!(cache.get("key").is_some());
+        assert!(!cache.refresh("missing"));
+    }
 }
 
 /// A cache backend: in-process memory or an external Valkey / Redis server.
@@ -226,12 +268,14 @@ pub enum CacheBackend {
 /// Cache facade used by the network layer and the HTTP handlers.
 pub struct Cache {
     backend: CacheBackend,
+    requests: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl Default for Cache {
     fn default() -> Self {
         Self {
             backend: CacheBackend::Memory(ResponseCache::default()),
+            requests: Mutex::default(),
         }
     }
 }
@@ -240,6 +284,7 @@ impl Cache {
     pub fn memory(ttl: Duration, max_bytes: usize) -> Self {
         Self {
             backend: CacheBackend::Memory(ResponseCache::new(ttl, max_bytes)),
+            requests: Mutex::default(),
         }
     }
 
@@ -248,11 +293,29 @@ impl Cache {
     pub fn valkey(url: &str, ttl: Duration) -> Self {
         Self {
             backend: CacheBackend::Valkey(ValkeyCache::new(url, ttl)),
+            requests: Mutex::default(),
         }
     }
 
     pub fn is_valkey(&self) -> bool {
         matches!(self.backend, CacheBackend::Valkey(_))
+    }
+
+    /// Coordinate cache misses without serializing unrelated requests. Weak
+    /// entries do not keep completed requests alive; prune them on the next miss.
+    /// Dropping a cancelled fetch also releases its lock for the next caller.
+    pub(crate) fn request_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut requests = self
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        requests.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = requests.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        requests.insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     pub fn key(method: &str, url: &str, body: &str) -> String {
@@ -273,6 +336,24 @@ impl Cache {
         }
     }
 
+    /// Like `get`, but an expired entry is also returned so its validators
+    /// can be revalidated with a conditional request.
+    pub async fn get_with_stale(&self, key: &str) -> Option<CachedResponse> {
+        match &self.backend {
+            CacheBackend::Memory(cache) => cache.get_with_stale(key),
+            CacheBackend::Valkey(cache) => cache.get_with_stale(key).await,
+        }
+    }
+
+    /// Extend the TTL of an existing entry after a 304 revalidation.
+    /// Returns whether the entry was still stored.
+    pub async fn refresh(&self, key: &str) -> bool {
+        match &self.backend {
+            CacheBackend::Memory(cache) => cache.refresh(key),
+            CacheBackend::Valkey(cache) => cache.refresh(key).await,
+        }
+    }
+
     pub async fn clear(&self) {
         match &self.backend {
             CacheBackend::Memory(cache) => cache.clear(),
@@ -287,6 +368,9 @@ impl Cache {
         }
     }
 }
+
+/// Namespace of the response-cache keys in Valkey / Redis.
+const VALKEY_KEY_PREFIX: &str = "saferustxng:cache:";
 
 /// A cache stored in Valkey / Redis, like the upstream valkey cache backend.
 pub struct ValkeyCache {
@@ -312,7 +396,7 @@ impl ValkeyCache {
         }
     }
 
-    async fn command(&self, args: &[&str]) -> Result<Option<String>, String> {
+    async fn raw_command(&self, args: &[&str]) -> Result<ValkeyReply, String> {
         let mut pooled = self.connection.lock().await;
         // Cancellation must discard the connection.
         let mut connection = match pooled.take() {
@@ -326,8 +410,17 @@ impl ValkeyCache {
         response
     }
 
+    async fn command(&self, args: &[&str]) -> Result<Option<String>, String> {
+        Ok(flatten_reply(self.raw_command(args).await?))
+    }
+
+    fn namespaced(key: &str) -> String {
+        format!("{VALKEY_KEY_PREFIX}{key}")
+    }
+
     pub async fn get(&self, key: &str) -> Option<CachedResponse> {
-        match self.command(&["GET", key]).await {
+        let key = Self::namespaced(key);
+        match self.command(&["GET", &key]).await {
             Ok(Some(payload)) => match decode_response(&payload) {
                 Some(response) => {
                     self.hit.fetch_add(1, Ordering::Relaxed);
@@ -357,7 +450,8 @@ impl ValkeyCache {
             return;
         };
         let ttl = self.ttl.as_secs().max(1).to_string();
-        match self.command(&["SET", key, &payload, "EX", &ttl]).await {
+        let key = Self::namespaced(key);
+        match self.command(&["SET", &key, &payload, "EX", &ttl]).await {
             Ok(_) => {
                 self.entries.fetch_add(1, Ordering::Relaxed);
             }
@@ -367,12 +461,66 @@ impl ValkeyCache {
         }
     }
 
+    /// Return the entry even when its TTL elapsed. Valkey enforces the TTL
+    /// server side and drops expired values, so this matches `get` without
+    /// touching the hit/miss counters.
+    pub async fn get_with_stale(&self, key: &str) -> Option<CachedResponse> {
+        let key = Self::namespaced(key);
+        match self.command(&["GET", &key]).await {
+            Ok(Some(payload)) => decode_response(&payload),
+            _ => None,
+        }
+    }
+
+    /// Extend the TTL of an existing entry after a 304 revalidation.
+    pub async fn refresh(&self, key: &str) -> bool {
+        let ttl = self.ttl.as_secs().max(1).to_string();
+        let key = Self::namespaced(key);
+        matches!(
+            self.command(&["EXPIRE", &key, &ttl]).await,
+            Ok(Some(reply)) if reply == "1"
+        )
+    }
+
+    /// Drop every entry of this namespace using SCAN + DEL instead of blocking KEYS.
     pub async fn clear(&self) {
-        if let Ok(Some(keys)) = self.command(&["KEYS", "searxng:*"]).await {
-            for key in keys.split('\n') {
-                if !key.is_empty() {
-                    let _ = self.command(&["DEL", key]).await;
+        let pattern = format!("{VALKEY_KEY_PREFIX}*");
+        let mut cursor = "0".to_string();
+        loop {
+            let reply = match self
+                .raw_command(&["SCAN", &cursor, "MATCH", &pattern, "COUNT", "256"])
+                .await
+            {
+                Ok(reply) => reply,
+                Err(_) => return,
+            };
+            let ValkeyReply::Array(items) = reply else {
+                return;
+            };
+            let mut items = items.into_iter();
+            cursor = match items.next() {
+                Some(ValkeyReply::Bulk(Some(value))) | Some(ValkeyReply::Simple(value)) => value,
+                _ => return,
+            };
+            let keys: Vec<String> = match items.next() {
+                Some(ValkeyReply::Array(keys)) => keys
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        ValkeyReply::Bulk(Some(value)) | ValkeyReply::Simple(value) => Some(value),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !keys.is_empty() {
+                let mut args = vec!["DEL"];
+                args.extend(keys.iter().map(String::as_str));
+                if self.raw_command(&args).await.is_err() {
+                    return;
                 }
+            }
+            if cursor == "0" {
+                return;
             }
         }
     }
@@ -396,6 +544,11 @@ fn encode_response(response: &CachedResponse) -> Option<String> {
         "final_url": response.final_url,
         "headers": response.headers,
         "body": base64::engine::general_purpose::STANDARD.encode(response.body.as_slice()),
+        // Optional validators. Older payloads omit both keys and older
+        // decoders ignore them, so the format stays compatible in both
+        // directions.
+        "etag": response.etag,
+        "last_modified": response.last_modified,
     });
     serde_json::to_string(&document).ok()
 }
@@ -429,13 +582,51 @@ fn decode_response(payload: &str) -> Option<CachedResponse> {
             .to_string(),
         headers,
         body: std::sync::Arc::new(body),
+        etag: document
+            .get("etag")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
+        last_modified: document
+            .get("last_modified")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
     })
+}
+
+/// Upper bound on one RESP bulk argument this process reads.
+pub(crate) const MAX_BULK_LENGTH: usize = 64 * 1024 * 1024;
+
+/// Upper bound on RESP array nesting depth.
+pub(crate) const MAX_REPLY_DEPTH: usize = 8;
+
+/// Upper bound on one RESP header line.
+pub(crate) const MAX_LINE_LENGTH: usize = 16 * 1024;
+
+/// Total wire bytes one reply may occupy across all nested bulks and arrays.
+pub(crate) const MAX_REPLY_TOTAL: usize = MAX_BULK_LENGTH;
+
+/// Parse one untrusted RESP length or count header and check against `limit`.
+pub(crate) fn bounded_resp_length(header: &str, limit: usize) -> Result<usize, String> {
+    let value: i64 = header
+        .parse()
+        .map_err(|_| format!("resp: {header:?} is not a length"))?;
+    if value < 0 {
+        return Err(format!("resp: negative length {value}"));
+    }
+    let length = usize::try_from(value).map_err(|_| format!("resp: length {value} overflows"))?;
+    if length > limit {
+        return Err(format!(
+            "resp: length {length} exceeds the {limit} byte limit"
+        ));
+    }
+    Ok(length)
 }
 
 /// A tiny RESP client over a Tokio stream.
 struct ValkeyConnection {
     reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
     writer: tokio::net::tcp::OwnedWriteHalf,
+    reply_budget: usize,
 }
 
 impl ValkeyConnection {
@@ -459,6 +650,7 @@ impl ValkeyConnection {
         let mut connection = Self {
             reader: tokio::io::BufReader::new(reader),
             writer,
+            reply_budget: MAX_REPLY_TOTAL,
         };
         if database != 0 {
             let database = database.to_string();
@@ -467,8 +659,8 @@ impl ValkeyConnection {
         Ok(connection)
     }
 
-    /// Run one command; bulk replies come back as Some(String), nil as None.
-    async fn command(&mut self, args: &[&str]) -> Result<Option<String>, String> {
+    /// Run one command and return its raw reply.
+    async fn command(&mut self, args: &[&str]) -> Result<ValkeyReply, String> {
         use tokio::io::AsyncWriteExt as _;
         let mut request = format!("*{}\r\n", args.len());
         for argument in args {
@@ -482,66 +674,70 @@ impl ValkeyConnection {
             .flush()
             .await
             .map_err(|error| error.to_string())?;
-        match self.read_reply().await? {
-            ValkeyReply::Bulk(value) => Ok(value),
-            ValkeyReply::Simple(value) => Ok(Some(value)),
-            ValkeyReply::Integer(value) => Ok(Some(value.to_string())),
-            ValkeyReply::Nil => Ok(None),
-            ValkeyReply::Array(items) => Ok(Some(
-                items
-                    .into_iter()
-                    .filter_map(|item| match item {
-                        ValkeyReply::Bulk(Some(value)) | ValkeyReply::Simple(value) => Some(value),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )),
-        }
+        self.reply_budget = MAX_REPLY_TOTAL;
+        self.read_reply(0).await
+    }
+
+    fn charge_reply(&mut self, cost: usize) -> Result<(), String> {
+        self.reply_budget = self
+            .reply_budget
+            .checked_sub(cost)
+            .ok_or_else(|| format!("cache: reply larger than {MAX_REPLY_TOTAL} bytes"))?;
+        Ok(())
     }
 
     fn read_reply(
         &mut self,
+        depth: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ValkeyReply, String>> + Send + '_>>
     {
-        Box::pin(self.read_reply_inner())
+        Box::pin(self.read_reply_inner(depth))
     }
 
-    async fn read_reply_inner(&mut self) -> Result<ValkeyReply, String> {
+    async fn read_reply_inner(&mut self, depth: usize) -> Result<ValkeyReply, String> {
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+        if depth > MAX_REPLY_DEPTH {
+            return Err(format!("resp: reply nested deeper than {MAX_REPLY_DEPTH}"));
+        }
         let mut line = String::new();
-        self.reader
+        (&mut self.reader)
+            .take(MAX_LINE_LENGTH as u64)
             .read_line(&mut line)
             .await
             .map_err(|error| error.to_string())?;
         if line.is_empty() {
             return Err("cache: connection closed".into());
         }
-        let marker = line.chars().next().unwrap_or(' ');
-        let rest = line[1..].trim_end().to_string();
+        if !line.ends_with('\n') {
+            return Err(format!("cache: header line longer than {MAX_LINE_LENGTH}"));
+        }
+        self.charge_reply(line.len())?;
+        let mut chars = line.chars();
+        let marker = chars.next().unwrap_or(' ');
+        let rest = chars.as_str().trim_end().to_string();
         Ok(match marker {
             '+' => ValkeyReply::Simple(rest),
             '-' => return Err(format!("cache: {rest}")),
             ':' => ValkeyReply::Integer(rest.parse().unwrap_or(0)),
             '$' => {
-                let length: i64 = rest.parse().unwrap_or(-1);
-                if length < 0 {
-                    ValkeyReply::Nil
-                } else {
-                    let mut buffer = vec![0u8; length as usize + 2];
-                    self.reader
-                        .read_exact(&mut buffer)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    buffer.truncate(length as usize);
-                    ValkeyReply::Bulk(Some(String::from_utf8_lossy(&buffer).to_string()))
-                }
+                let Some(length) = resp_bulk_length(&rest)? else {
+                    return Ok(ValkeyReply::Nil);
+                };
+                self.charge_reply(length)?;
+                let mut buffer = vec![0u8; length + 2];
+                self.reader
+                    .read_exact(&mut buffer)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                buffer.truncate(length);
+                ValkeyReply::Bulk(Some(String::from_utf8_lossy(&buffer).to_string()))
             }
             '*' => {
-                let count: i64 = rest.parse().unwrap_or(0);
+                let count = resp_element_count(&rest)?;
+                self.charge_reply(count)?;
                 let mut items = Vec::new();
-                for _ in 0..count.max(0) {
-                    items.push(self.read_reply().await?);
+                for _ in 0..count {
+                    items.push(self.read_reply(depth + 1).await?);
                 }
                 ValkeyReply::Array(items)
             }
@@ -550,12 +746,45 @@ impl ValkeyConnection {
     }
 }
 
+fn resp_bulk_length(header: &str) -> Result<Option<usize>, String> {
+    if header.starts_with('-') {
+        return Ok(None);
+    }
+    bounded_resp_length(header, MAX_BULK_LENGTH).map(Some)
+}
+
+fn resp_element_count(header: &str) -> Result<usize, String> {
+    if header.starts_with('-') {
+        return Ok(0);
+    }
+    bounded_resp_length(header, MAX_BULK_LENGTH / 3)
+}
+
 enum ValkeyReply {
     Simple(String),
     Bulk(Option<String>),
     Integer(i64),
     Array(Vec<ValkeyReply>),
     Nil,
+}
+
+fn flatten_reply(reply: ValkeyReply) -> Option<String> {
+    match reply {
+        ValkeyReply::Bulk(value) => value,
+        ValkeyReply::Simple(value) => Some(value),
+        ValkeyReply::Integer(value) => Some(value.to_string()),
+        ValkeyReply::Nil => None,
+        ValkeyReply::Array(items) => Some(
+            items
+                .into_iter()
+                .filter_map(|item| match item {
+                    ValkeyReply::Bulk(Some(value)) | ValkeyReply::Simple(value) => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -589,7 +818,10 @@ mod valkey_tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut first = tokio::io::BufReader::new(stream);
-            assert_eq!(read_command(&mut first).await, ["GET", "first"]);
+            assert_eq!(
+                read_command(&mut first).await,
+                ["GET", "saferustxng:cache:first"]
+            );
             requested.send(()).unwrap();
             cancelled.await.unwrap();
             let payload =
@@ -601,7 +833,10 @@ mod valkey_tests {
 
             let (stream, _) = listener.accept().await.unwrap();
             let mut second = tokio::io::BufReader::new(stream);
-            assert_eq!(read_command(&mut second).await, ["GET", "second"]);
+            assert_eq!(
+                read_command(&mut second).await,
+                ["GET", "saferustxng:cache:second"]
+            );
             let payload =
                 r#"{"status":200,"final_url":"https://second.invalid/","body":"c2Vjb25k"}"#;
             second
@@ -655,6 +890,13 @@ mod valkey_tests {
                 let mut stream = tokio::io::BufReader::new(stream);
                 assert_eq!(read_command(&mut stream).await[0], "GET");
                 if stall_write {
+                    // GET (fast path), GET (under the request lock) and GET
+                    // (stale lookup) all miss before the origin response is
+                    // written back with SET.
+                    for _ in 0..2 {
+                        stream.get_mut().write_all(b"$-1\r\n").await.unwrap();
+                        assert_eq!(read_command(&mut stream).await[0], "GET");
+                    }
                     stream.get_mut().write_all(b"$-1\r\n").await.unwrap();
                     assert_eq!(read_command(&mut stream).await[0], "SET");
                 }
@@ -696,6 +938,8 @@ mod valkey_tests {
                 .into_iter()
                 .collect(),
             body: std::sync::Arc::new(b"hello".to_vec()),
+            etag: Some("\"v1\"".into()),
+            last_modified: Some("Thu, 01 Jan 2026 00:00:00 GMT".into()),
         };
         let payload = encode_response(&response).expect("encode");
         let decoded = decode_response(&payload).expect("decode");
@@ -706,5 +950,177 @@ mod valkey_tests {
             decoded.headers.get("content-type").map(String::as_str),
             Some("text/html")
         );
+        assert_eq!(decoded.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(
+            decoded.last_modified.as_deref(),
+            Some("Thu, 01 Jan 2026 00:00:00 GMT")
+        );
+    }
+
+    #[test]
+    fn payloads_without_validators_decode_for_compatibility() {
+        let payload = r#"{"status":200,"final_url":"https://example.test/","body":"aGVsbG8="}"#;
+        let decoded = decode_response(payload).expect("decode");
+        assert_eq!(decoded.body.as_slice(), b"hello");
+        assert!(decoded.etag.is_none());
+        assert!(decoded.last_modified.is_none());
+    }
+
+    #[tokio::test]
+    async fn valkey_get_with_stale_returns_the_entry_without_counting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["GET", "saferustxng:cache:key"]
+            );
+            let payload = r#"{"status":200,"final_url":"https://example.test/","body":"aGVsbG8=","etag":"\"v1\""}"#;
+            stream
+                .get_mut()
+                .write_all(format!("${}\r\n{payload}\r\n", payload.len()).as_bytes())
+                .await
+                .unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        let stale = cache.get_with_stale("key").await.expect("entry");
+        assert_eq!(stale.body.as_slice(), b"hello");
+        assert_eq!(stale.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(cache.stats().hit, 0);
+        assert_eq!(cache.stats().miss, 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_extends_the_valkey_ttl() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["EXPIRE", "saferustxng:cache:key", "60"]
+            );
+            stream.get_mut().write_all(b":1\r\n").await.unwrap();
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["EXPIRE", "saferustxng:cache:missing", "60"]
+            );
+            stream.get_mut().write_all(b":0\r\n").await.unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        assert!(cache.refresh("key").await);
+        assert!(!cache.refresh("missing").await);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn valkey_clear_scans_the_namespace_and_deletes_matching_keys() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["SCAN", "0", "MATCH", "saferustxng:cache:*", "COUNT", "256"]
+            );
+            stream
+                .get_mut()
+                .write_all(b"*2\r\n$1\r\n7\r\n*1\r\n$19\r\nsaferustxng:cache:a\r\n")
+                .await
+                .unwrap();
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["DEL", "saferustxng:cache:a"]
+            );
+            stream.get_mut().write_all(b":1\r\n").await.unwrap();
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["SCAN", "7", "MATCH", "saferustxng:cache:*", "COUNT", "256"]
+            );
+            stream
+                .get_mut()
+                .write_all(b"*2\r\n$1\r\n0\r\n*1\r\n$19\r\nsaferustxng:cache:b\r\n")
+                .await
+                .unwrap();
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["DEL", "saferustxng:cache:b"]
+            );
+            stream.get_mut().write_all(b":1\r\n").await.unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        cache.clear().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_bulk_reply_fails_without_allocating() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["GET", "saferustxng:cache:key"]
+            );
+            stream
+                .get_mut()
+                .write_all(b"$999999999999\r\n")
+                .await
+                .unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        assert!(cache.get("key").await.is_none());
+        server.await.unwrap();
+        assert_eq!(cache.stats().error, 1);
+    }
+
+    #[tokio::test]
+    async fn a_multibyte_reply_marker_does_not_panic() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["GET", "saferustxng:cache:key"]
+            );
+            stream
+                .get_mut()
+                .write_all("\u{05e0}\n".as_bytes())
+                .await
+                .unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        assert!(cache.get("key").await.is_none());
+        server.await.unwrap();
+        assert_eq!(cache.stats().miss, 1);
+    }
+
+    #[tokio::test]
+    async fn a_deeply_nested_reply_fails_the_read() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            assert_eq!(
+                read_command(&mut stream).await,
+                ["GET", "saferustxng:cache:key"]
+            );
+            let nested = "*1\r\n".repeat(MAX_REPLY_DEPTH + 2);
+            stream.get_mut().write_all(nested.as_bytes()).await.unwrap();
+        });
+        let cache = Cache::valkey(&url, Duration::from_secs(60));
+        assert!(cache.get("key").await.is_none());
+        server.await.unwrap();
+        assert_eq!(cache.stats().error, 1);
     }
 }

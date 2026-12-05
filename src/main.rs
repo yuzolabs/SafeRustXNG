@@ -1,5 +1,6 @@
 //! Binary entry point: `saferustxng [--config FILE] [--bind ADDRESS] [--port PORT]`.
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,6 +20,13 @@ OPTIONS:
     -c, --config <FILE>    Settings file (default: $SEARXNG_SETTINGS_PATH)
     -b, --bind <ADDRESS>   Address to listen on (default: server.bind_address)
     -p, --port <PORT>      Port to listen on (default: server.port)
+    --check-config         Validate the settings, build the engines and print
+                           whether this instance can search (no socket is opened)
+    --check-engines        Send a live diagnostic query to every enabled engine
+                           and classify its response (uses network, no socket)
+    --query <TEXT>         Probe query for --check-engines (default: rust)
+    --timeout <SECONDS>    Per-engine timeout for --check-engines (default: 5)
+    --json                 Print --check-engines output as JSON
     -v, --version          Print the version
     -h, --help             Print this help
 
@@ -29,6 +37,11 @@ ENVIRONMENT:
 ";
 
 struct Args {
+    check_config: bool,
+    check_engines: bool,
+    query: Option<String>,
+    timeout: Option<f64>,
+    json: bool,
     config: Option<PathBuf>,
     bind: Option<String>,
     port: Option<u16>,
@@ -36,6 +49,11 @@ struct Args {
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut args = Args {
+        check_config: false,
+        check_engines: false,
+        query: None,
+        timeout: None,
+        json: false,
         config: None,
         bind: None,
         port: None,
@@ -46,6 +64,16 @@ fn parse_args() -> Result<Option<Args>, String> {
             "-h" | "--help" => {
                 print!("{HELP}");
                 return Ok(None);
+            }
+            "--check-config" => args.check_config = true,
+            "--check-engines" => args.check_engines = true,
+            "--json" => args.json = true,
+            "--query" => {
+                args.query = Some(argv.next().ok_or("--query needs a value")?);
+            }
+            "--timeout" => {
+                let value = argv.next().ok_or("--timeout needs seconds")?;
+                args.timeout = Some(value.parse().map_err(|_| "--timeout needs seconds")?);
             }
             "-v" | "--version" => {
                 println!("{}", version_string());
@@ -71,6 +99,16 @@ fn parse_args() -> Result<Option<Args>, String> {
                         .map_err(|_| "--port needs a number")?,
                 );
             }
+            other if other.starts_with("--query=") => {
+                args.query = Some(other["--query=".len()..].to_string());
+            }
+            other if other.starts_with("--timeout=") => {
+                args.timeout = Some(
+                    other["--timeout=".len()..]
+                        .parse()
+                        .map_err(|_| "--timeout needs seconds")?,
+                );
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -82,8 +120,10 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,saferustxng=debug")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
         .init();
 
     let args = match parse_args() {
@@ -94,6 +134,24 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.check_engines && args.check_config {
+        eprintln!("error: --check-engines only accepts --config, --query, --timeout and --json");
+        return ExitCode::from(2);
+    }
+    if args.check_engines && (args.bind.is_some() || args.port.is_some()) {
+        eprintln!("error: --check-engines does not open a socket; drop --bind/--port");
+        return ExitCode::from(2);
+    }
+    if !args.check_engines && (args.query.is_some() || args.timeout.is_some() || args.json) {
+        eprintln!("error: --query, --timeout and --json need --check-engines");
+        return ExitCode::from(2);
+    }
+    if let Some(timeout) = args.timeout {
+        if !timeout.is_finite() || timeout <= 0.0 {
+            eprintln!("error: --timeout needs a positive number of seconds");
+            return ExitCode::from(2);
+        }
+    }
 
     let settings_path = args.config.or_else(Settings::path_from_env);
     let mut settings = match Settings::load(settings_path.as_deref()) {
@@ -103,14 +161,19 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let address = match apply_listener(&mut settings, args.bind, args.port) {
-        Ok(address) => address,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
+    let address = if args.check_engines {
+        None
+    } else {
+        match apply_listener(&mut settings, args.bind, args.port) {
+            Ok(address) => Some(address),
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
         }
     };
 
+    let warnings = settings.warnings();
     let searcher = match Searcher::new(settings) {
         Ok(searcher) => searcher,
         Err(error) => {
@@ -118,8 +181,64 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    for warning in &warnings {
+        tracing::warn!("{}", warning);
+    }
+    if args.check_engines {
+        let options = saferustxng::probe::ProbeOptions {
+            query: args
+                .query
+                .unwrap_or_else(|| saferustxng::probe::DEFAULT_QUERY.to_string()),
+            timeout: std::time::Duration::from_secs_f64(
+                args.timeout
+                    .unwrap_or(saferustxng::probe::DEFAULT_TIMEOUT.as_secs_f64()),
+            ),
+            concurrency: saferustxng::probe::DEFAULT_CONCURRENCY,
+        };
+        let summary = saferustxng::probe::run(&searcher, &options).await;
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        if args.json {
+            let _ = writeln!(out, "{}", summary.to_json());
+        } else {
+            for report in &summary.engines {
+                if writeln!(out, "{}", report.line()).is_err() {
+                    break;
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    if args.check_config {
+        let readiness = saferustxng::diagnostics::Readiness::evaluate(
+            &searcher.settings,
+            searcher.registry.len(),
+            Some(searcher.local_index.is_some()),
+        );
+        // No search has run yet, so only the circuit policy can be reported
+        // here. The live per-engine phases are on `/stats` and `/metrics`.
+        let circuit = &searcher.settings.search.circuit;
+        let report = serde_json::json!({
+            "ready": readiness.ready,
+            "engines": readiness.engines,
+            "local_index": readiness.local_index,
+            "reasons": readiness.reasons,
+            "warnings": warnings,
+            "circuit": {
+                "enabled": circuit.enabled,
+                "window": circuit.window,
+                "failure_ratio": circuit.failure_ratio,
+                "minimum_samples": circuit.minimum_samples,
+                "open_seconds": circuit.open_seconds,
+                "max_open_seconds": circuit.max_open_seconds,
+            },
+        });
+        println!("{report}");
+        return ExitCode::SUCCESS;
+    }
     tracing::info!(engines = searcher.registry.len(), "{}", version_string());
 
+    let shutdown_grace = settings_shutdown_grace(&searcher);
     let state = AppState::new(searcher);
     // Track the last request so an idle sidecar can exit on its own.
     let idle_seconds = idle_timeout_seconds(&state);
@@ -137,6 +256,7 @@ async fn main() -> ExitCode {
             },
         ));
 
+    let address = address.expect("the listen address is resolved outside --check-engines");
     let listener = match tokio::net::TcpListener::bind(address).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -146,15 +266,50 @@ async fn main() -> ExitCode {
     };
     tracing::info!("listening on http://{address}");
 
-    if let Err(error) = axum::serve(
+    // Stop is decided once and shared: the server drains, and a watchdog ends
+    // the drain when shutdown_grace elapses so a container or service manager
+    // never has to kill the process.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_reason(activity, idle_seconds).await;
+        let _ = stop_tx.send(true);
+    });
+    let mut drain_rx = stop_rx.clone();
+    let graceful = async move {
+        while drain_rx.changed().await.is_ok() {
+            if *drain_rx.borrow() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    let mut watchdog_rx = stop_rx.clone();
+    let watchdog = async move {
+        while watchdog_rx.changed().await.is_ok() {
+            if *watchdog_rx.borrow() {
+                break;
+            }
+        }
+        tokio::time::sleep(shutdown_grace).await;
+    };
+    let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_reason(activity, idle_seconds))
-    .await
-    {
-        eprintln!("error: server failed: {error}");
-        return ExitCode::FAILURE;
+    .with_graceful_shutdown(graceful);
+    tokio::select! {
+        result = serve => {
+            if let Err(error) = result {
+                eprintln!("error: server failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        () = watchdog => {
+            tracing::warn!(
+                grace = ?shutdown_grace,
+                "shutdown grace elapsed; stopping with requests still running"
+            );
+        }
     }
     ExitCode::SUCCESS
 }
@@ -183,6 +338,10 @@ fn apply_listener(
     format!("{bind}:{port}")
         .parse()
         .map_err(|error| format!("invalid listen address {bind}:{port}: {error}"))
+}
+
+fn settings_shutdown_grace(searcher: &Searcher) -> std::time::Duration {
+    searcher.settings.server.shutdown_grace()
 }
 
 /// Seconds since the epoch.
@@ -224,8 +383,28 @@ async fn shutdown_reason(activity: std::sync::Arc<AtomicU64>, idle_seconds: u64)
     }
 }
 
+/// Resolve on SIGINT (Ctrl-C) or, on Unix, SIGTERM.
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot watch SIGTERM, only Ctrl-C is handled");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
     tracing::info!("shutting down");
 }
 

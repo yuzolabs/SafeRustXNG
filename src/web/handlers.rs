@@ -37,6 +37,8 @@ pub struct SearchParams {
     pub theme: Option<String>,
     pub autocomplete: Option<String>,
     pub enabled_engines: Option<String>,
+    /// Fail the request when `engines=` names an engine that does not exist.
+    pub strict_engines: Option<String>,
     pub disabled_engines: Option<String>,
     pub enabled_plugins: Option<String>,
     pub disabled_plugins: Option<String>,
@@ -119,6 +121,14 @@ fn search_form(state: &AppState, headers: &HeaderMap, error: Option<String>) -> 
     })
 }
 
+/// Longest accepted query string, in characters.
+///
+/// The value bounds the URL every engine builds and the work done in query
+/// parsing; longer input is rejected with a 400 in the requested format.
+const MAX_QUERY_CHARS: usize = 2048;
+
+use crate::settings::MAX_PAGENO;
+
 /// Run a search and render it in the requested format.
 async fn run_search(
     state: AppState,
@@ -135,17 +145,35 @@ async fn run_search(
         .clone()
         .filter(|format| !format.is_empty())
         .unwrap_or_else(|| "html".to_string());
+    // Check the limiter before validating the rest of the query: a rejected
+    // request still costs a response, so an invalid one must not be free.
+    if let Some(response) = limiter_response(
+        &state,
+        &format,
+        state.limiter.check(peer.0, &headers, &format),
+    ) {
+        return response;
+    }
     if !settings.search.formats.contains(&format) {
-        return error_page(
+        return format_error(
             &state,
+            &format,
             StatusCode::BAD_REQUEST,
-            &format!("format {:?} is not enabled on this instance", format),
+            &format!("format {format:?} is not enabled on this instance"),
         );
     }
 
     let raw_query = params.q.clone().unwrap_or_default();
     if raw_query.trim().is_empty() {
-        return error_page(&state, StatusCode::BAD_REQUEST, "missing query");
+        return format_error(&state, &format, StatusCode::BAD_REQUEST, "missing query");
+    }
+    if raw_query.chars().count() > MAX_QUERY_CHARS {
+        return format_error(
+            &state,
+            &format,
+            StatusCode::BAD_REQUEST,
+            &format!("query is too long: the limit is {MAX_QUERY_CHARS} characters"),
+        );
     }
 
     let mut query = SearchQuery::parse(
@@ -159,10 +187,52 @@ async fn run_search(
         .filter(|value| !value.is_empty())
         .or_else(|| Some(preferences.locale.clone()).filter(|value| !value.is_empty()))
         .unwrap_or_default();
+    // Upstream `parse_lang`: `:lang` bang > `language` parameter > language
+    // preference.
+    if let Some(language) = params.language.as_deref()
+        && let Err(message) = query.apply_language_param(language)
+    {
+        return format_error(&state, &format, StatusCode::BAD_REQUEST, &message);
+    }
+    let language_requested = !query.languages.is_empty();
+    query.apply_language_preference(&preferences.language);
+    // Most engines take their language/region from `query.locale`, so an
+    // explicitly requested language doubles as the locale — unless the
+    // caller picked a locale as well.
+    if language_requested
+        && params
+            .locale
+            .as_deref()
+            .map(|value| value.is_empty())
+            .unwrap_or(true)
+        && let Some(language) = query.languages.first()
+    {
+        query.locale = if matches!(language.as_str(), "auto" | "all") {
+            query.engine_language()
+        } else {
+            language.clone()
+        };
+    }
+    query.follow_query_script(
+        language_requested
+            || params
+                .locale
+                .as_deref()
+                .is_some_and(|value| !value.is_empty()),
+    );
     query.pageno = params.pageno.unwrap_or(1).max(1);
     query.time_range = params.time_range.as_deref().and_then(TimeRange::parse);
     query.safesearch = params.safesearch.unwrap_or(preferences.safesearch).min(2);
-    query.timeout_limit = params.timeout_limit;
+    if let Some(timeout_limit) = params.timeout_limit {
+        if !crate::aggregator::is_valid_timeout_limit(timeout_limit) {
+            let message = format!(
+                "timeout_limit must be a finite number of seconds greater than 0 and at most {}",
+                crate::aggregator::MAX_TIMEOUT_LIMIT
+            );
+            return format_error(&state, &format, StatusCode::BAD_REQUEST, &message);
+        }
+        query.timeout_limit = Some(timeout_limit);
+    }
 
     let categories = split_param(params.categories.as_deref())
         .or_else(|| split_param(params.category.as_deref()))
@@ -176,11 +246,17 @@ async fn run_search(
     } else {
         preferences.max_page
     };
-    if max_page > 0 && query.pageno > max_page {
-        return error_page(
+    let page_limit = if max_page > 0 {
+        max_page.min(MAX_PAGENO)
+    } else {
+        MAX_PAGENO
+    };
+    if query.pageno > page_limit {
+        return format_error(
             &state,
+            &format,
             StatusCode::BAD_REQUEST,
-            &format!("page number is out of range: {max_page} is the maximum number of pages"),
+            &format!("page number is out of range: {page_limit} is the maximum number of pages"),
         );
     }
 
@@ -188,17 +264,9 @@ async fn run_search(
         .unwrap_or_else(|| preferences.enabled_plugins.clone());
     let disabled_plugins = split_param(params.disabled_plugins.as_deref())
         .unwrap_or_else(|| preferences.disabled_plugins.clone());
-    let language = if preferences.language.is_empty() {
-        query.engine_language()
-    } else {
-        preferences.language.clone()
-    };
+    let language = query.engine_language();
 
-    let user = user_info(&headers);
-    if let Some(response) = limiter_response(&state, state.limiter.check(peer.0, &headers, &format))
-    {
-        return response;
-    }
+    let user = user_info(&state, &peer, &headers);
 
     let request = SearchRequest {
         query: query.clone(),
@@ -218,6 +286,11 @@ async fn run_search(
         include_domains: split_param(params.include_domains.as_deref()).unwrap_or_default(),
         exclude_domains: split_param(params.exclude_domains.as_deref()).unwrap_or_default(),
         site_retry_done: false,
+        strict_engines: params
+            .strict_engines
+            .as_deref()
+            .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
+            .unwrap_or(false),
         strategy: match params.strategy.as_deref() {
             Some("staged") => crate::settings::SearchStrategy::Staged,
             Some("parallel") => crate::settings::SearchStrategy::Parallel,
@@ -227,7 +300,7 @@ async fn run_search(
 
     let response = searcher.search(request).await;
     if let Some(error) = &response.error {
-        return error_page(&state, StatusCode::BAD_REQUEST, error);
+        return format_error(&state, &format, StatusCode::BAD_REQUEST, error);
     }
     if let Some(url) = response.redirect_url.clone() {
         return Redirect::to(&url).into_response();
@@ -235,15 +308,18 @@ async fn run_search(
 
     match format.as_str() {
         "json" => {
+            // Suspensions live in the engine runtime state, not in the
+            // response, so the views are derived from the searcher.
+            let suspended = super::suspended_engine_views(state.searcher.as_ref());
             let full = params
                 .full
                 .as_deref()
                 .map(|value| matches!(value, "1" | "true" | "on" | "yes"))
                 .unwrap_or(false);
             if full {
-                axum::Json(super::feeds::json_response_full(&response)).into_response()
+                axum::Json(super::feeds::json_response_full(&response, &suspended)).into_response()
             } else {
-                axum::Json(super::feeds::upstream_json(&response)).into_response()
+                axum::Json(super::feeds::upstream_json(&response, &suspended)).into_response()
             }
         }
         "csv" => super::feeds::csv_response(&response),
@@ -362,6 +438,8 @@ fn results_page(
         })
         .collect();
 
+    let suspended_engines = super::suspended_engine_views(state.searcher.as_ref());
+
     render(ResultsTemplate {
         instance_name: state.settings().general.instance_name.clone(),
         version: VERSION.to_string(),
@@ -378,6 +456,8 @@ fn results_page(
         infoboxes,
         has_unresponsive: !unresponsive.is_empty(),
         unresponsive_engines: unresponsive,
+        has_suspended: !suspended_engines.is_empty(),
+        suspended_engines,
         number_of_results: response.number_of_results,
         pageno,
         has_prev: prev_url.is_some(),
@@ -399,12 +479,26 @@ fn results_page(
     })
 }
 
+/// Whole-request budget of `/autocompleter`.
+///
+/// Each backend is one outbound request, so the handler as a whole needs a
+/// bound that does not grow with the number of names in `backend=`.
+const AUTOCOMPLETE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// `GET /autocompleter`.
 pub async fn autocompleter(
     State(state): State<AppState>,
     Query(params): Query<AutocompleteParams>,
+    peer: ClientAddr,
     headers: HeaderMap,
 ) -> Response {
+    if let Some(response) = limiter_response(
+        &state,
+        "json",
+        state.limiter.check(peer.0, &headers, "html"),
+    ) {
+        return response;
+    }
     let query = params.q.clone().unwrap_or_default();
     if query.trim().is_empty() {
         return axum::Json(Vec::<String>::new()).into_response();
@@ -431,24 +525,38 @@ pub async fn autocompleter(
         .clone()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| preferences.locale.clone());
-    let mut suggestions = Vec::new();
+    // `backend=` is caller input: keep only names this build actually knows,
+    // once each, so a long list cannot turn one request into many outbound
+    // calls.
+    let mut candidates: Vec<&str> = Vec::new();
     for candidate in backend.split(',') {
         let candidate = candidate.trim();
-        if candidate.is_empty() {
+        if candidate.is_empty() || !crate::autocomplete::BACKENDS.contains(&candidate) {
             continue;
         }
-        suggestions = crate::autocomplete::suggest(
-            &state.searcher.network,
-            state.settings(),
-            candidate,
-            &query,
-            &locale,
-        )
-        .await;
-        if !suggestions.is_empty() {
-            break;
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
         }
     }
+    let lookup = async {
+        for candidate in candidates {
+            let suggestions = crate::autocomplete::suggest(
+                &state.searcher.network,
+                state.settings(),
+                candidate,
+                &query,
+                &locale,
+            )
+            .await;
+            if !suggestions.is_empty() {
+                return suggestions;
+            }
+        }
+        Vec::new()
+    };
+    let suggestions = tokio::time::timeout(AUTOCOMPLETE_DEADLINE, lookup)
+        .await
+        .unwrap_or_default();
     axum::Json(suggestions).into_response()
 }
 
@@ -781,11 +889,34 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
 /// Render the metrics in the Prometheus exposition format. The engine metric
 /// names are the upstream ones (`searxng_engines_*`).
 fn prometheus_metrics(state: &AppState) -> String {
-    let metrics = state.searcher.metrics.snapshot();
-    let cache = state.searcher.cache.stats();
+    let readiness = crate::diagnostics::Readiness::evaluate(
+        state.settings(),
+        state.searcher.registry.len(),
+        Some(state.searcher.local_index.is_some()),
+    );
+    render_prometheus(
+        &state.searcher.metrics.snapshot(),
+        &state.searcher.cache.stats(),
+        &readiness,
+        &state.limiter.stats(),
+        &state.searcher.engine_snapshots(),
+    )
+}
+
+/// Render the exposition from already-collected snapshots.
+fn render_prometheus(
+    metrics: &crate::metrics::MetricsSnapshot,
+    cache: &crate::cache::CacheStats,
+    readiness: &crate::diagnostics::Readiness,
+    limiter: &super::limiter::LimiterStats,
+    engines: &[crate::engine::state::EngineSnapshot],
+) -> String {
     let mut out = String::new();
     let counter = |name: &str, help: &str, out: &mut String| {
         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n"));
+    };
+    let gauge = |name: &str, help: &str, out: &mut String| {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
     };
     counter(
         "searxng_search_requests_total",
@@ -809,6 +940,16 @@ fn prometheus_metrics(state: &AppState) -> String {
         "# HELP searxng_uptime_seconds Process uptime\n# TYPE searxng_uptime_seconds gauge\n",
     );
     out.push_str(&format!("searxng_uptime_seconds {:.3}\n", metrics.uptime));
+    out.push_str("# HELP searxng_search_duration_seconds_sum Total time spent inside searches\n# TYPE searxng_search_duration_seconds_sum counter\n");
+    out.push_str(&format!(
+        "searxng_search_duration_seconds_sum {:.6}\n",
+        metrics.search_duration_micros as f64 / 1_000_000.0
+    ));
+    out.push_str("# HELP searxng_search_duration_seconds_count Searches that contributed to the sum\n# TYPE searxng_search_duration_seconds_count counter\n");
+    out.push_str(&format!(
+        "searxng_search_duration_seconds_count {}\n",
+        metrics.search_duration_count
+    ));
     counter("searxng_cache_hit_total", "Number of cache hits", &mut out);
     out.push_str(&format!("searxng_cache_hit_total {}\n", cache.hit));
     counter(
@@ -821,6 +962,75 @@ fn prometheus_metrics(state: &AppState) -> String {
         "# HELP searxng_cache_entries Cached responses\n# TYPE searxng_cache_entries gauge\n",
     );
     out.push_str(&format!("searxng_cache_entries {}\n", cache.entries));
+    counter(
+        "searxng_cache_error_total",
+        "Cache backend errors (decode or transport)",
+        &mut out,
+    );
+    out.push_str(&format!("searxng_cache_error_total {}\n", cache.error));
+    gauge(
+        "searxng_cache_bytes",
+        "Bytes held by the in-memory cache",
+        &mut out,
+    );
+    out.push_str(&format!("searxng_cache_bytes {}\n", cache.bytes));
+
+    gauge(
+        "searxng_ready",
+        "1 when a search source (engine or local index) is configured",
+        &mut out,
+    );
+    out.push_str(&format!("searxng_ready {}\n", u8::from(readiness.ready)));
+    gauge(
+        "searxng_engines_configured",
+        "Engines built from the configuration",
+        &mut out,
+    );
+    out.push_str(&format!(
+        "searxng_engines_configured {}\n",
+        readiness.engines
+    ));
+    gauge(
+        "searxng_local_index",
+        "1 when a configured local index exists on disk",
+        &mut out,
+    );
+    out.push_str(&format!(
+        "searxng_local_index {}\n",
+        u8::from(readiness.local_index)
+    ));
+
+    out.push_str("# HELP searxng_limiter_requests_total Requests seen by the limiter, by verdict\n# TYPE searxng_limiter_requests_total counter\n");
+    out.push_str(&format!(
+        "searxng_limiter_requests_total{{verdict=\"allowed\"}} {}\n",
+        limiter.allowed
+    ));
+    out.push_str(&format!(
+        "searxng_limiter_requests_total{{verdict=\"challenged\"}} {}\n",
+        limiter.challenged
+    ));
+    out.push_str(&format!(
+        "searxng_limiter_requests_total{{verdict=\"blocked\"}} {}\n",
+        limiter.blocked
+    ));
+    gauge(
+        "searxng_limiter_tracked",
+        "Clients currently tracked by the limiter",
+        &mut out,
+    );
+    out.push_str(&format!("searxng_limiter_tracked {}\n", limiter.tracked));
+
+    out.push_str("# HELP searxng_http_responses_total HTTP responses by status class\n# TYPE searxng_http_responses_total counter\n");
+    for (class, value) in [
+        ("2xx", metrics.response_2xx),
+        ("3xx", metrics.response_3xx),
+        ("4xx", metrics.response_4xx),
+        ("5xx", metrics.response_5xx),
+    ] {
+        out.push_str(&format!(
+            "searxng_http_responses_total{{status=\"{class}\"}} {value}\n"
+        ));
+    }
 
     out.push_str("# HELP searxng_engines_request_count_total Requests sent to an engine\n# TYPE searxng_engines_request_count_total counter\n");
     out.push_str("# HELP searxng_engines_result_count_total Results returned by an engine\n# TYPE searxng_engines_result_count_total counter\n");
@@ -828,7 +1038,9 @@ fn prometheus_metrics(state: &AppState) -> String {
     out.push_str("# HELP searxng_engines_response_time_total_seconds Time spent waiting for an engine\n# TYPE searxng_engines_response_time_total_seconds counter\n");
     out.push_str("# HELP searxng_engines_reliability_total Share of successful requests\n# TYPE searxng_engines_reliability_total gauge\n");
     out.push_str("# HELP searxng_engines_suspended Whether the engine is currently suspended\n# TYPE searxng_engines_suspended gauge\n");
-    for engine in state.searcher.engine_snapshots() {
+    out.push_str("# HELP searxng_engines_resting Whether the engine is resting due to repeated empty results\n# TYPE searxng_engines_resting gauge\n");
+    out.push_str("# HELP searxng_engines_resting_seconds Remaining rest time in seconds\n# TYPE searxng_engines_resting_seconds gauge\n");
+    for engine in engines {
         let label = engine.engine.replace('"', "");
         let reliability = if engine.stats.requests == 0 {
             0.0
@@ -858,6 +1070,56 @@ fn prometheus_metrics(state: &AppState) -> String {
             "searxng_engines_suspended{{engine=\"{label}\"}} {}\n",
             if engine.suspended { 1 } else { 0 }
         ));
+        out.push_str(&format!(
+            "searxng_engines_resting{{engine=\"{label}\"}} {}\n",
+            if engine.resting { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "searxng_engines_resting_seconds{{engine=\"{label}\"}} {:.3}\n",
+            engine.resting_for
+        ));
+    }
+
+    // Engine health: the circuit breaker and the suspension ladder.
+    out.push_str("# HELP searxng_engines_circuit_state Circuit breaker phase; 1 for the phase named by the state label\n# TYPE searxng_engines_circuit_state gauge\n");
+    out.push_str("# HELP searxng_engines_circuit_failure_ratio Failure share of the circuit rolling window\n# TYPE searxng_engines_circuit_failure_ratio gauge\n");
+    out.push_str("# HELP searxng_engines_circuit_samples Outcomes currently in the circuit rolling window\n# TYPE searxng_engines_circuit_samples gauge\n");
+    out.push_str("# HELP searxng_engines_circuit_open_seconds Seconds until the open circuit allows a trial\n# TYPE searxng_engines_circuit_open_seconds gauge\n");
+    out.push_str("# HELP searxng_engines_suspended_seconds Remaining suspension time in seconds\n# TYPE searxng_engines_suspended_seconds gauge\n");
+    out.push_str("# HELP searxng_engines_consecutive_failures Consecutive failures since the last success\n# TYPE searxng_engines_consecutive_failures gauge\n");
+    for engine in engines {
+        let label = engine.engine.replace('"', "");
+        for state in [
+            crate::engine::state::CircuitState::Closed,
+            crate::engine::state::CircuitState::HalfOpen,
+            crate::engine::state::CircuitState::Open,
+        ] {
+            out.push_str(&format!(
+                "searxng_engines_circuit_state{{engine=\"{label}\",state=\"{}\"}} {}\n",
+                state.as_str(),
+                u8::from(engine.circuit == state)
+            ));
+        }
+        out.push_str(&format!(
+            "searxng_engines_circuit_failure_ratio{{engine=\"{label}\"}} {:.6}\n",
+            engine.circuit_failure_ratio
+        ));
+        out.push_str(&format!(
+            "searxng_engines_circuit_samples{{engine=\"{label}\"}} {}\n",
+            engine.circuit_samples
+        ));
+        out.push_str(&format!(
+            "searxng_engines_circuit_open_seconds{{engine=\"{label}\"}} {:.3}\n",
+            engine.circuit_open_for
+        ));
+        out.push_str(&format!(
+            "searxng_engines_suspended_seconds{{engine=\"{label}\"}} {:.3}\n",
+            engine.suspended_for
+        ));
+        out.push_str(&format!(
+            "searxng_engines_consecutive_failures{{engine=\"{label}\"}} {}\n",
+            engine.consecutive_failures
+        ));
     }
     out.push_str("# EOF\n");
     out
@@ -882,10 +1144,13 @@ pub async fn research(
 ) -> Response {
     let question = params.q.clone().unwrap_or_default();
     if question.trim().is_empty() {
-        return error_page(&state, StatusCode::BAD_REQUEST, "missing question");
+        return format_error(&state, "json", StatusCode::BAD_REQUEST, "missing question");
     }
-    if let Some(response) = limiter_response(&state, state.limiter.check(peer.0, &headers, "json"))
-    {
+    if let Some(response) = limiter_response(
+        &state,
+        "json",
+        state.limiter.check(peer.0, &headers, "json"),
+    ) {
         return response;
     }
     let settings = state.settings();
@@ -897,15 +1162,57 @@ pub async fn research(
         .max_sources
         .unwrap_or(settings.research.max_sources)
         .clamp(1, 50);
-    let report = state
-        .searcher
-        .research(&question, max_queries, max_sources)
-        .await;
+    let Ok(_slot) = state.research_slots.clone().try_acquire_owned() else {
+        return format_error(
+            &state,
+            "json",
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent research requests; retry later",
+        );
+    };
+    let deadline = std::time::Duration::from_secs(settings.research.deadline.max(1));
+    let report = match tokio::time::timeout(
+        deadline,
+        state.searcher.research(&question, max_queries, max_sources),
+    )
+    .await
+    {
+        Ok(report) => report,
+        Err(_) => {
+            return format_error(
+                &state,
+                "json",
+                StatusCode::GATEWAY_TIMEOUT,
+                &format!(
+                    "research did not finish within {}s; reduce max_queries or max_sources",
+                    deadline.as_secs()
+                ),
+            );
+        }
+    };
     axum::Json(report).into_response()
 }
 
 pub async fn healthz() -> Response {
     (StatusCode::OK, "OK").into_response()
+}
+
+/// `GET /readyz` — can this instance return search results at all?
+///
+/// Shares the readiness evaluation with `--check-config` and inspects only
+/// local facts (configured engines or an open local index).
+pub async fn readyz(State(state): State<AppState>) -> Response {
+    let readiness = crate::diagnostics::Readiness::evaluate(
+        state.settings(),
+        state.searcher.registry.len(),
+        Some(state.searcher.local_index.is_some()),
+    );
+    let status = if readiness.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, axum::Json(readiness)).into_response()
 }
 
 /// `GET /about`.
@@ -954,7 +1261,11 @@ pub async fn not_found(State(state): State<AppState>) -> Response {
 }
 
 /// Render a rejected request's limiter response.
-fn limiter_response(state: &AppState, verdict: LimiterVerdict) -> Option<Response> {
+pub(super) fn limiter_response(
+    state: &AppState,
+    format: &str,
+    verdict: LimiterVerdict,
+) -> Option<Response> {
     let (retry_after, message, set_cookie) = match verdict {
         LimiterVerdict::Allow => return None,
         LimiterVerdict::Blocked {
@@ -968,7 +1279,7 @@ fn limiter_response(state: &AppState, verdict: LimiterVerdict) -> Option<Respons
         } => (retry_after, message, Some(set_cookie)),
         LimiterVerdict::Redirect => return Some(Redirect::to("/").into_response()),
     };
-    let mut response = error_page(state, StatusCode::TOO_MANY_REQUESTS, &message);
+    let mut response = format_error(state, format, StatusCode::TOO_MANY_REQUESTS, &message);
     if retry_after > 0
         && let Ok(value) = axum::http::HeaderValue::from_str(&retry_after.to_string())
     {
@@ -980,6 +1291,23 @@ fn limiter_response(state: &AppState, verdict: LimiterVerdict) -> Option<Respons
         response.headers_mut().append(header::SET_COOKIE, value);
     }
     Some(response)
+}
+
+/// Render a rejected request in the format the caller asked for.
+///
+/// A JSON client cannot read an HTML error page, so the reason has to travel
+/// in the body contract the request selected. HTML stays the default.
+fn format_error(state: &AppState, format: &str, status: StatusCode, message: &str) -> Response {
+    match format {
+        "json" => (status, axum::Json(serde_json::json!({ "error": message }))).into_response(),
+        "csv" | "rss" | "plain" => (
+            status,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            message.to_string(),
+        )
+            .into_response(),
+        _ => error_page(state, status, message),
+    }
 }
 
 fn error_page(state: &AppState, status: StatusCode, message: &str) -> Response {
@@ -1001,20 +1329,10 @@ fn preferences_of(headers: &HeaderMap, state: &AppState) -> Preferences {
     )
 }
 
-fn user_info(headers: &HeaderMap) -> UserInfo {
-    let ip = headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .split(',')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_default();
+fn user_info(state: &AppState, peer: &ClientAddr, headers: &HeaderMap) -> UserInfo {
+    // Forwarded headers are only honoured from configured proxies, exactly
+    // as the rate limiter decides; a plugin must not show a spoofed address.
+    let ip = state.limiter.real_ip(peer.0, headers).to_string();
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -1059,14 +1377,120 @@ fn decode_form(value: &str) -> String {
         .to_string()
 }
 
-/// Keep the helper used by the preferences template (it renders lists).
-pub fn _join_list(values: &[String]) -> String {
-    join_list(values)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aggregator::Searcher;
+    use crate::settings::Settings;
+
+    #[test]
+    fn a_blocked_limiter_verdict_is_a_429_with_retry_after() {
+        let state = AppState::new(Searcher::new(Settings::defaults()).expect("searcher"));
+        let response = limiter_response(
+            &state,
+            "json",
+            LimiterVerdict::Blocked {
+                retry_after: 42,
+                message: "too many requests in API_WINDOW (4)".into(),
+            },
+        )
+        .expect("a blocked verdict renders a response");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("42")
+        );
+    }
+
+    #[test]
+    fn prometheus_exposition_includes_circuit_and_suspension_series() {
+        let metrics = crate::metrics::MetricsSnapshot {
+            uptime: 12.5,
+            searches: 7,
+            engine_requests: 21,
+            engine_errors: 2,
+            engine_timeouts: 1,
+            results: 40,
+            cache_hits: 3,
+            response_2xx: 5,
+            response_3xx: 0,
+            response_4xx: 1,
+            response_5xx: 0,
+            search_duration_micros: 2_500_000,
+            search_duration_count: 7,
+        };
+        let cache = crate::cache::CacheStats {
+            hit: 3,
+            miss: 4,
+            entries: 2,
+            bytes: 1024,
+            error: 1,
+        };
+        let readiness = crate::diagnostics::Readiness {
+            ready: true,
+            engines: 1,
+            local_index: false,
+            reasons: Vec::new(),
+        };
+        let limiter = crate::web::limiter::LimiterStats {
+            enabled: true,
+            allowed: 9,
+            challenged: 1,
+            blocked: 0,
+            tracked: 2,
+        };
+        let engines = vec![crate::engine::state::EngineSnapshot {
+            engine: "example".to_string(),
+            stats: crate::engine::state::EngineStats {
+                requests: 10,
+                results: 20,
+                errors: 2,
+                timeouts: 1,
+                http_errors: 1,
+                total_time: 1.5,
+            },
+            consecutive_failures: 2,
+            suspended: true,
+            suspended_for: 45.25,
+            suspension_reason: Some("captcha".to_string()),
+            resting: false,
+            resting_for: 0.0,
+            circuit: crate::engine::state::CircuitState::Open,
+            circuit_open_for: 18.5,
+            circuit_failure_ratio: 0.75,
+            circuit_samples: 12,
+        }];
+        let rendered = render_prometheus(&metrics, &cache, &readiness, &limiter, &engines);
+        assert!(
+            rendered
+                .contains("searxng_engines_circuit_state{engine=\"example\",state=\"closed\"} 0\n")
+        );
+        assert!(
+            rendered.contains(
+                "searxng_engines_circuit_state{engine=\"example\",state=\"half-open\"} 0\n"
+            )
+        );
+        assert!(
+            rendered
+                .contains("searxng_engines_circuit_state{engine=\"example\",state=\"open\"} 1\n")
+        );
+        assert!(
+            rendered
+                .contains("searxng_engines_circuit_failure_ratio{engine=\"example\"} 0.750000\n")
+        );
+        assert!(rendered.contains("searxng_engines_circuit_samples{engine=\"example\"} 12\n"));
+        assert!(
+            rendered.contains("searxng_engines_circuit_open_seconds{engine=\"example\"} 18.500\n")
+        );
+        assert!(
+            rendered.contains("searxng_engines_suspended_seconds{engine=\"example\"} 45.250\n")
+        );
+        assert!(rendered.contains("searxng_engines_consecutive_failures{engine=\"example\"} 2\n"));
+        assert!(rendered.ends_with("# EOF\n"));
+    }
 
     #[test]
     fn form_bodies_keep_repeated_keys() {

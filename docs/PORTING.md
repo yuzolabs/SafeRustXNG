@@ -15,7 +15,7 @@
 | --- | --- |
 | `src/settings.rs`, `settings.toml` | `searx/settings_defaults.py`, `searx/settings_loader.py`, `searx/settings.yml` |
 | `src/query.rs` | `searx/query.py` |
-| `src/results.rs` | `searx/results.py`, `searx/result_types/` |
+| `src/results/mod.rs`, `src/results/rank.rs` | `searx/results.py`, `searx/result_types/` |
 | `src/engine/mod.rs` | `searx/engines/__init__.py` |
 | `src/engine/state.rs` | `searx/engines/__init__.py` の suspend / error 処理 |
 | `src/engine/util.rs` | `searx/utils.py` 相当の補助（API・フィード要約のタグ/エンティティ除去、URL 展開。`src/engine/xpath.rs` と `src/engine/xml.rs` は削除済み） |
@@ -50,10 +50,10 @@
 | レート制限・bot 検出（`limiter.toml`、botdetection） | 部分 | 信頼プロキシ配下の実 IP 解決、許可/拒否 IP リスト（CIDR 対応）、バースト・長期・API のスライディング窓 IP 制限、ステートレス HMAC Cookie による link token チャレンジを実装（`src/web/limiter.rs`）。Valkey 共有カウンタや一部のヘッダプローブ等は未移植であり、上流との完全な同一性は保証しない |
 | 検索 API（html / json / csv / rss） | 移植済み | `format=` で切り替え |
 | `/autocompleter` | 移植済み | duckduckgo（既定） / wikipedia / mwmbl。google は削除済み。未知・削除済みのバックエンドは外部通信せず空の候補を返す |
-| `/config`、`/preferences`、`/stats`、`/healthz`、`/opensearch.xml` | 移植済み | 設定は Cookie 保存（上流と同じ発想） |
+| `/config`、`/preferences`、`/stats`、`/stats/errors`、`/healthz`、`/readyz`、`/metrics`、`/opensearch.xml` | 移植済み | 設定は Cookie 保存（上流と同じ発想）。`/readyz`・`/stats/errors` は運用監視向け JSON 拡張 |
 | HTML UI（検索フォーム、結果一覧、ページ送り、設定画面） | 部分 | simple テーマ相当の 1 テーマのみ。テーマ切り替えは Cookie に保存するだけ |
 | 多言語 UI（babel 翻訳） | 未移植 | UI 文言は英語のみ |
-| プラグイン | 部分 | 7 件を移植（下表）。上流は 13 件 |
+| プラグイン | 部分 | 11 件を移植（下表）。上流は 13 件 |
 | アンサー（answerers: 通貨、天気、単位変換など） | 未移植 | `searx/answerers/` は対象外 |
 | インフォボックス | 部分 | 型と描画は実装済み。生成するエンジンは未実装 |
 | 結果タイプ（image / video / paper / file などの型付き結果） | 部分 | `SearchResult` + `metadata` で表現。型付きサブクラスは未移植 |
@@ -72,9 +72,10 @@
 | `time_zone` | 部分（都市名と固定オフセットの表。上流は地理 API を使用） |
 | `oa_doi_rewrite` | 移植済み（既定無効） |
 | `self_info` | 移植済み（既定無効） |
-| `infinite_scroll` | 未移植（UI のみの機能） |
-| `ahmia_filter` / `tor_check` | 未移植（Tor 前提のため対象外） |
-| `unit_converter` | 未移植 |
+| `infinite_scroll` | 登録のみ（UI のみの機能で、実装は持たない。設定画面と `/config` に表示される。既定無効） |
+| `ahmia_filter` | 移植済み（同梱の小さな一覧で onion の結果を除外する簡易版。上流の約 5.9 万件のデータは同梱しない。既定有効） |
+| `tor_check` | 移植済み（簡易版。外部へは問い合わせず、Tor の exit 確認用のリンクを答える。既定無効） |
+| `unit_converter` | 移植済み（指数表記を含むロケール別小数点対応） |
 
 ## エンジン対応
 
@@ -90,7 +91,7 @@
 | github | `github.py` | `api.github.com`。`api_key` があれば Authorization を付与 |
 | stackexchange | `stackexchange.py` | `api_site` でサイトを選択（既定 stackoverflow） |
 | crates.io | `crates.py` | `/api/v1/crates` |
-| npm | `npm.py` | 上流と同じく `https://api.npms.io/v2/search`（`size=25`、`from` オフセット）を使用（`src/engines/npm.rs` 冒頭コメントの npm レジストリ表記は旧記述） |
+| npm | `npm.py` | 公式 npm レジストリ（`https://registry.npmjs.org/-/v1/search`）を使用 |
 | docker hub | `docker_hub.py` | `/api/search/v3/catalog/search` |
 | arxiv | `arxiv.py` | Atom XML を quick-xml で解析。時間範囲指定時は `sortBy=submittedDate`（日付フィルタではなく並び順） |
 | 時間範囲の扱い | — | `time_range` 指定時: crossref=`from-pub-date` + 新しい順、github=`sort=updated` + `pushed:>日付`、stackexchange=`sort=creation` + `fromdate`、hackernews=`numericFilters` |
@@ -128,3 +129,24 @@
 3. アンサー（通貨・天気・単位変換）とインフォボックスの生成側
 4. UI の多言語化（上流の翻訳カタログの取り込み。現在は英語 UI のみ）
 5. 上流テストスイートの取り込み（過去の課題記録では独自テスト 120 件。現在の件数ではありません）
+
+## 上流 RustXNG `v0.40.1` までの選択的移植記録
+
+分岐点 `b283cc48155f6c89832cf73375971ba3b9c1cbd5` からミラー `https://gitlab.com/sahenjp/rustxng-mirror` のタグ `v0.40.1`（コミット `86d190c3d956c2b5ab81e5633f5ef0bb1716af40`、タグオブジェクト `d184ca6`、公開鍵未公開のため EDDSA 署名は未検証）までの 134 コミットのうち、非 HTML 移植対象と分類した 64 コミット（および既存バックポート済みの残り差分）の扱いを分野ごとに次の表に記録します。ページ取得・MCP・クロール・プロファイル・提供元監査台帳・HTML 抽出・ローカル索引の書き込み（schema v3）は SafeRustXNG の非 HTML 設計方針に従いすべて対象外です。
+
+| 範囲 | 取り込んだ主な上流コミット | 備考・対象外判断 |
+| :--- | :--- | :--- |
+| 監査基準線・CI | （SafeRustXNG 固有修正） | `.github/security-baseline.json` 更新、`cargo audit` ゲート復旧 |
+| 依存関係・MSRV 1.89 | `9e77a13`, `856ba22`, `c0f5b18`, `3fa85f0`, `c07945e`, `ec94a38`, `2f70206` | `yaml_serde 0.10.7`・`askama 0.16`・`rusqlite 0.43`・MSRV 1.89・`libz-sys`/`rustix`/`url`/`cookie` 更新。不要なメジャー更新（`8c624f2` `getrandom 0.4`、`51bd480` `toml 1.2`、`667caa5` `base64 0.23`、`9e77a13` の `sha2 0.11`）と、上流の依存グループ更新（`a51913b`、`a2ed82c`。`Cargo.lock` には適用していない）は見送り |
+| 非 HTML 表面ガード | （SafeRustXNG 固有テスト） | `tests/non_html_surface.rs`、`tools/test_non_html_deps.py` 追加 |
+| 未使用モジュール削除 | `cc34686` | 未使用 `src/i18n.rs`・`src/wikidata_infobox.rs` 等を削除 |
+| ネットワーク強化 | `188f778`, `9fb4fbd`, `14f6228`, `a89ded3`, `627c4dc`, `b90b2a4` | エンジン宛先/リダイレクト/8 MiB 検証、混在 DNS フィルタ、メディア同時数 4 件、`ca_bundle`/OS CA、オプトイン `identified_ua`/`host_spacing_*`（既定無効） |
+| キャッシュ・条件付き GET・RESP 境界 | `9811044`, `7b284c0`, `09b4e4c`, `0de4fac`, `3cd66cb`, `620a845`, `f29055d` | 同時ミス集約、条件付き GET 再検証と別 URL 再取得、`Retry-After`、Valkey 名前空間 + `SCAN`、RESP 64 MiB/深さ 8/非 ASCII ガード |
+| Web / HTTP / Limiter / CSV | `81d21cc`, `f318d72`, `91a8f67`, `78eba37`, `a69f961`, `627c4dc`, `b1dad34` | `strict_engines`、`timeout_limit`/クエリ長/`pageno`/POST 64 KiB 検証、要求形式別エラー、CSV 数式無害化、API/HTML レート分離、`suspended_engines`、`image_proxy` `Referer` 除去 |
+| エンジン実行・サーキットブレーカー | `e6181cb`, `627c4dc`, `c873c36`, `620a845`, `742dc97`, `f29055d` | 毒化ロック復旧、指数休止はしご、`early_stop_grace`、ローリング窓サーキットブレーカー、panic 分離 |
+| 観測性・CLI・終了制御 | `81d21cc`, `651b758`, `57c00bc`, `91a8f67`, `d5ffe50`, `71388da`, `3431806`, `627c4dc`, `be8579f` | 既定ログ `info`（`stderr` 出力）、`/readyz`・`/stats/errors`・`/metrics` 拡張、`--check-config`・`--check-engines`、`SIGTERM` + `server.shutdown_grace` |
+| Deep Research 強化 | `fee1a93`, `49136fa`, `4444956` | JSON クエリ配列解析、不正計画フォールバック、LLM/埋め込みクライアント強化とサブクエリ並列化（HTML 本文取得は対象外） |
+| ランキング・言語・公式サイト補完 | `664f5bf`, `7fb910e`, `188f778`, `856ba22`, `f7639ce`, `72b705f`, `c4a7607`, `e511b18`, `742dc97`, `00befd2`, `b90b2a4`, `4444956`, `305943d` | `results/rank.rs` 分割、転載統合・`relevance_score`/`merged_sources`、一致数/テキスト一致/近接重複（既定無効）、`Engine::is_applicable`・`language=all`・ハングル検出・`site_routes`、Wikidata SPARQL 公式サイト補完（既定無効） |
+| 非 HTML エンジンと `quick-xml 0.42` | `188f778`, `a2628a1`, `7b284c0`, `305943d`, `856ba22`, `b12d465`, `b90b2a4`, `627c4dc`, `c172c1f` | `cinii`/`qiita`/`deepseek`（検索のみ）/Wikipedia コンパニオン 2 件追加（すべて既定無効）、mwmbl v2・npm・MDN・Packagist 等更新、カテゴリ 1 文字分割修正、`quick-xml 0.42` 更新 |
+| UI・プラグイン | `8d7068c`, `83c8e86`, `0833803`, `627c4dc`, `be8579f` | オートコンプリート順維持、単位変換指数表記ロケール対応、ホーム画面ラジオタブ、結果画面休止表示、統計画面サーキット列 |
+| テスト・ツール・OpenAPI・Fuzz・文書 | `b5dc2a5`, `842a82a`, `3431806`, `ecbc157`, `0833803`, `c24beeb`, `4fa96dd`, `8465dcf`, `2005f1f`, `620a845` | `tests/cli.rs`・HTTP 回帰、URL 境界判定、`smoke_agent_setup.py` 再接続 + `/readyz`、`docs/openapi.yaml` + drift テスト、`fuzz/`（`resp_reply` / `proxy_signature` のみ）。`5535a15` は SafeRustXNG の `release.yml` に `release-please` や `stage`/`container` ジョブが無いため該当せず見送り。上流 35 エンジン構成向けオフライン実験（`4e0cd68`, `826bbe5`）は見送り。上流 `620a845` の多言語ベンチのうち、質問セット `bench/quality-multilingual.json` とその記録 `docs/BENCHMARK-MULTILINGUAL.md` は同梱しない。`tools/eval_quality.py` の `--by-lang` は同梱の `bench/quality-questions.json` で使える |

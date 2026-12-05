@@ -110,7 +110,7 @@ async fn html_is_rejected_before_waiting_for_its_body_or_retrying() {
                 assert!(matches!(&error, NetworkError::Status { body, response, .. }
                     if body.is_empty() && response.body.is_empty()));
                 let (kind, suspension) = if status == StatusCode::FORBIDDEN {
-                    (FailureKind::AccessDenied, 86_400)
+                    (FailureKind::AccessDenied, 3_600)
                 } else {
                     (FailureKind::TooManyRequests, 300)
                 };
@@ -280,6 +280,8 @@ async fn cached_html_is_not_returned_to_engines() {
                 final_url: url.into(),
                 headers: [("content-type".into(), "text/html".into())].into(),
                 body: Arc::new(b"<html>stale cache entry</html>".to_vec()),
+                etag: None,
+                last_modified: None,
             },
         )
         .await;

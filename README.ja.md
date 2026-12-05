@@ -21,6 +21,7 @@
 ## SafeRustXNGの用途
 
 SafeRustXNG（<https://github.com/yuzolabs/SafeRustXNG/tree/main>）は、[SearXNG](https://github.com/searxng/searxng)を基にした[sahenjp/RustXNG](https://github.com/sahenjp/RustXNG)から派生する、Rust実装のセルフホスト型メタ検索エンジンであり、HTMLスクレイピング系エンジンおよび検索結果ページのHTML取得を削除したフォークです。
+crate版番号`0.26.0`・非HTML構成・既定有効エンジン76件を維持しつつ、上流`v0.40.1`（`sahenjp/rustxng-mirror`、コミット`86d190c3d956c2b5ab81e5633f5ef0bb1716af40`）までの非HTMLセキュリティ・信頼性・観測性・エンジン・ランキング改善を選択的に取り込んでいます。
 複数の非HTML検索先（API・フィード等）の結果を統合し、単一のJSON APIおよびブラウザ画面として返します（検索結果ページのHTML本文取得は行いません）。
 エージェントが必要な情報をその都度検索し、モデルへ渡す文章量を抑えるための基盤です。
 
@@ -107,7 +108,7 @@ cargo install --git https://github.com/yuzolabs/SafeRustXNG.git --branch main --
 ```
 
 `saferustxng`（バージョン出力`SafeRustXNG 0.26.0`）と`saferustxng-index`が導入されます。
-`Cargo.toml`で宣言されている最低対応版（MSRV）はRust 1.88（CIワークフローにRust 1.88.0ジョブを定義）で、ローカル検証はRust 1.98.0（`rustc 1.98.0 (88d9e12ae 2026-08-18)`）で実施しています。
+`Cargo.toml`で宣言されている最低対応版（MSRV）はRust 1.89（CIワークフローにRust 1.89.0ジョブを定義）で、ローカル検証はRust 1.98.0（`rustc 1.98.0 (88d9e12ae 2026-08-18)`）で実施しています。
 （`--git https://github.com/sahenjp/RustXNG.git --tag v0.26.0`は上流の履歴タグであり、SafeRustXNGのHTML取得削除が含まれることは確認されていません。）
 
 ### 3. Docker
@@ -144,7 +145,7 @@ cargo build --release --locked --bin saferustxng
 ./target/release/saferustxng --bind 127.0.0.1 --port 29483
 ```
 
-生成されるバイナリは`target/release/saferustxng`（バージョン出力`SafeRustXNG 0.26.0`）です。Rust 1.88以降（推奨は現在のstable）を利用してください。
+生成されるバイナリは`target/release/saferustxng`（バージョン出力`SafeRustXNG 0.26.0`）です。Rust 1.89以降（推奨は現在のstable）を利用してください。
 
 ## 設定と運用
 
@@ -165,11 +166,16 @@ saferustxng --config /path/to/settings.toml
 エンジン一覧が空または省略されていても、既定エンジンを復元せず空のままにします。
 
 - `/healthz`：プロセスのヘルスチェック。成功しても外部エンジンの検索成功までは保証しません。
+- `/readyz`：検索可能性の確認（有効なエンジンまたは読めるローカルインデックスがあればHTTP 200、どちらも無ければHTTP 503。外部通信は行いません）。
 - `/config`：登録エンジンと公開可能な設定情報。
-- `/stats`、`/metrics`：実行時の統計・メトリクス。
-- エンジンごとのタイムアウト、サスペンド、空結果が続いた場合の自動休止。
+- `/stats`、`/stats/errors`、`/metrics`：実行時の統計、エンジン状態スナップショット（休止・空結果待機・サーキットブレーカー状態を含むJSON）、およびOpenMetrics形式のメトリクス。
+- `--check-config`と`--check-engines`：オフライン設定・readiness診断（標準出力にJSON）およびライブエンジン疎通診断。
+- `SIGTERM`によるグレースフル終了（上限は`server.shutdown_grace`、既定10秒）。
+- エンジンごとのタイムアウト、指数バックオフ付きサスペンド、空結果休止、ローリング窓サーキットブレーカー（`[search.circuit]`）、`search.early_stop_grace`による遅延エンジン打ち切り。
+- ランキング・重複の統合・外部への発信を変える移植済みの機構は、既定では無効です（`consensus_weight = 0.0`、`text_match_weight = 0.0`、`dedup_fuzzy = false`、`official_sites = false`、`identified_ua = false`、`host_spacing_ms = 0`）。転載の統合、サーキットブレーカー（`[search.circuit]`）、`search.early_stop_grace = 0.75`、休止の段階的延長は既定で有効で、返る結果や応答時間が変わることがあります。
 - `SAFERUSTXNG_IDLE_TIMEOUT=300`：5分間リクエストがなければ終了。
-- 任意のValkey・Redisキャッシュと、データベースを検索するエンジン。
+- 任意のValkey・Redisキャッシュ（名前空間付きキーおよびRESP長・深さ制限）と、データベースを検索するエンジン。
+- 機械可読なHTTP API仕様（[docs/openapi.yaml](docs/openapi.yaml)）。
 - 実験機能のローカルインデックス`saferustxng-index`。既定では無効で、既存インデックスの`search`と`stats`のみに対応します（HTMLクローラーは提供しません）。
 
 [2026-11-02の監査](docs/AUDIT-2026-11-02.md)は過去時点の記録であり、現在の解決状況一覧ではありません。
@@ -215,6 +221,7 @@ Seal-0はSeal-Hardの部分集合で、重複する質問には同一の観測�
 | [ベンチマーク](docs/BENCHMARK.md) | 以前の性能・品質測定 |
 | [互換性](docs/COMPATIBILITY.md) | SearXNGとの互換性・差異 |
 | [対応範囲](docs/COVERAGE.md) | エンジンの対応範囲 |
+| [OpenAPI仕様](docs/openapi.yaml) | 機械可読なHTTP API契約 |
 | [ローカルインデックス](docs/LOCAL-INDEX.md) | 任意の既存BM25インデックス（`search` / `stats`のみ、HTMLクロールなし） |
 | [監査](docs/AUDIT-2026-11-02.md) | 指摘事項・再現ログ・優先順位 |
 | [セキュリティ](SECURITY.md) | 脆弱性の報告方法と依存関係の注意事項 |

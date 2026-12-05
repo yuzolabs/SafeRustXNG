@@ -196,7 +196,16 @@ impl FailureKind {
             Self::AccessDenied => Some("SearxEngineAccessDenied"),
             Self::Captcha => Some("SearxEngineCaptcha"),
             Self::TooManyRequests => Some("SearxEngineTooManyRequests"),
+            Self::Timeout => Some("SearxEngineTimeout"),
             _ => None,
+        }
+    }
+
+    /// Whether this failure has to repeat before it suspends the engine.
+    pub fn starts_suspension(self, consecutive_failures: u64) -> bool {
+        match self {
+            Self::Timeout => consecutive_failures >= 2,
+            _ => self.suspension_key().is_some(),
         }
     }
 
@@ -373,6 +382,13 @@ pub trait Engine: Send + Sync {
     /// Categories this engine answers for.
     fn categories(&self) -> &[String] {
         &self.meta().categories
+    }
+    /// Whether this engine applies to `query`. Engines that only answer their
+    /// own syntax (currency conversions, translation pairs, companion queries)
+    /// return `false` so general searches skip them before request
+    /// construction and failure accounting.
+    fn is_applicable(&self, _query: &Query) -> bool {
+        true
     }
     /// Whether the engine supports pageno.
     fn paging(&self) -> bool {

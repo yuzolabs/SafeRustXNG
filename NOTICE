@@ -11,6 +11,16 @@ Upstream work
                    https://github.com/searxng/searxng/blob/master/AUTHORS.rst
   SearXNG itself is a fork of searx by Adam Tauber (@asciimoo).
 
+  RustXNG          https://github.com/sahenjp/RustXNG
+                   Mirror: https://gitlab.com/sahenjp/rustxng-mirror
+  Licence          GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
+  Derived from     upstream commit b283cc48155f6c89832cf73375971ba3b9c1cbd5,
+                   with non-HTML security, reliability, ranking, engine, UI,
+                   and test changes selectively ported through tag v0.40.1
+                   (commit 86d190c3d956c2b5ab81e5633f5ef0bb1716af40, tag object
+                   d184ca6; tag EDDSA signature unverified because the signing
+                   public key is not published).
+
 What was taken from SearXNG
 ---------------------------
 Only behaviour, interfaces, configuration shapes and data were ported; no
@@ -36,22 +46,13 @@ The bundled external bang list is a reduced, hand written table; upstream ships
 a much larger compressed trie (\`searx/data/external_bangs.json\`) under the
 same licence.
 
-Third party crates
-------------------
-The Rust dependencies (axum, tokio, reqwest, serde, scraper, askama, ...) keep
-their own licences (MIT / Apache-2.0 or similar); see \`Cargo.lock\` and the
-respective crate repositories.
-
 Third-party crates
 ------------------
-  Dependencies are permissive (MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode).
-  Four transitive crates from the HTML/CSS stack are MPL-2.0 (file-level
-  copyleft, compatible with AGPL-3.0-or-later):
-
-    cssparser 0.31.2, cssparser-macros 0.6.1, dtoa-short 0.3.5, selectors 0.25.0
-
-  They are used unmodified through scraper; no files of these crates are
-  changed here, so no additional source-offer obligation arises from them.
+The Rust dependencies (axum, tokio, reqwest, serde, askama, quick-xml, ...)
+keep their own permissive licences (MIT / Apache-2.0 / BSD / ISC / Zlib /
+Unicode); see `Cargo.lock` and the respective crate repositories.
+HTML-scraping crates (`scraper`, `cssparser`, `selectors`, `html5ever`) have
+been removed from SafeRustXNG.
 
 Using SafeRustXNG from an MIT/Apache project
 --------------------------------------------
